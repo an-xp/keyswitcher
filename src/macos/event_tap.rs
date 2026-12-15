@@ -327,6 +327,9 @@ impl TypingPipeline {
         }
         self.typing_detect = config.typing_detect;
         self.retro_fix = config.retro_fix;
+        if self.hotkey != config.convert_hotkey || self.suggest_hotkey != config.suggest_hotkey {
+            self.mod_tap_armed = None;
+        }
         self.hotkey = config.convert_hotkey;
         self.suggest_hotkey = config.suggest_hotkey;
         self.spell = spell_cfg(config);
@@ -373,7 +376,7 @@ impl TypingPipeline {
         }
     }
 
-    /// Обработка keyDown. Возвращает событие (не меняем никогда).
+    /// Назначенное сочетание не должно одновременно запускать команду редактора.
     fn on_key_down(&mut self, event: ffi::CGEventRef) -> ffi::CGEventRef {
         // 1. Только «аппаратные» события: наши посты имеют другой sourceStateID.
         let state_id =
@@ -381,19 +384,25 @@ impl TypingPipeline {
         if state_id != i64::from(ffi::KCG_EVENT_SOURCE_STATE_HID) {
             return event;
         }
-        // 2. Автоповторы не анализируем.
-        if unsafe { ffi::CGEventGetIntegerValueField(event, ffi::KCG_KEYBOARD_EVENT_AUTOREPEAT) }
-            == 1
-        {
-            return event;
-        }
-
+        // Любая клавиша отменяет одиночное нажатие модификатора.
+        self.mod_tap_armed = None;
         self.flags = unsafe { ffi::CGEventGetFlags(event) };
         let keycode =
             unsafe { ffi::CGEventGetIntegerValueField(event, ffi::KCG_KEYBOARD_EVENT_KEYCODE) };
         let Ok(keycode) = u8::try_from(keycode) else {
             return event;
         };
+
+        let convert = !self.excluded && self.hotkey_matches(keycode);
+        if unsafe { ffi::CGEventGetIntegerValueField(event, ffi::KCG_KEYBOARD_EVENT_AUTOREPEAT) }
+            == 1
+        {
+            return if convert {
+                core::ptr::null_mut()
+            } else {
+                event
+            };
+        }
 
         // 3. Открытый попап подсказок: цифра 1–9 применяет вариант, Esc
         // закрывает; обе поглощаются. Любая другая клавиша закрывает
@@ -420,19 +429,16 @@ impl TypingPipeline {
         }
 
         // 4. Хоткеи работают всегда (модификаторы сверяем точно).
-        if self.hotkey_matches(keycode) {
+        if convert {
             log::debug!("хоткей: нажатие распознано (keycode={keycode:#x})");
             self.request_convert();
-            return event;
+            return core::ptr::null_mut();
         }
         if self.suggest_hotkey_matches(keycode) {
             log::debug!("хоткей вариантов: нажатие распознано (keycode={keycode:#x})");
             self.request_suggest();
             return event;
         }
-
-        // Любая аппаратная клавиша «погашает» взведённый тап модификатора.
-        self.mod_tap_armed = None;
 
         // 5. В исключениях не вмешиваемся — и слова не запоминаем
         // (иначе хоткей мог бы конвертировать слово, набранное в
@@ -1104,36 +1110,14 @@ impl TypingPipeline {
         let prev = self.flags;
         let cur = unsafe { ffi::CGEventGetFlags(event) };
         self.flags = cur;
-        let was = self.matching_mod_tap(prev);
-        let now = self.matching_mod_tap(cur);
-        match (was, now) {
-            // Модификаторы нажаты ровно в целевой комбинации — взводим.
-            (None, Some(kind)) => self.mod_tap_armed = Some(kind),
-            // Смена комбинации на лету (например, Option+Ctrl) — гасим.
-            (Some(_), Some(_)) => self.mod_tap_armed = None,
-            // Ушли из целевой комбинации: чистое отпускание -> триггер;
-            // если целевые модификаторы ещё держатся — просто гасим.
-            (Some(kind), None) => {
-                let mask = match kind {
-                    TapKind::Convert => hotkey_mod_mask(self.hotkey.mods),
-                    TapKind::Suggest => hotkey_mod_mask(self.suggest_hotkey.mods),
-                };
-                if self.mod_tap_armed == Some(kind) && cur & mask == 0 {
-                    log::debug!(
-                        "хоткей: тап модификатора ({})",
-                        match kind {
-                            TapKind::Convert => "конвертация",
-                            TapKind::Suggest => "варианты замены",
-                        }
-                    );
-                    match kind {
-                        TapKind::Convert => self.request_convert(),
-                        TapKind::Suggest => self.request_suggest(),
-                    }
-                }
-                self.mod_tap_armed = None;
+        let matched = self.matching_mod_tap(cur);
+        if self.excluded {
+            self.mod_tap_armed = None;
+        } else if let Some(kind) = advance_tap(&mut self.mod_tap_armed, prev, cur, matched) {
+            match kind {
+                TapKind::Convert => self.request_convert(),
+                TapKind::Suggest => self.request_suggest(),
             }
-            (None, None) => {}
         }
         event
     }
@@ -1379,22 +1363,24 @@ fn mods_match(m: HotkeyMods, f: ffi::CGEventFlags) -> bool {
         && (f & ffi::KCG_FLAG_COMMAND != 0) == m.cmd
 }
 
-/// Маска модификаторов хоткея (для проверки «хоть один ещё нажат»).
-fn hotkey_mod_mask(m: HotkeyMods) -> ffi::CGEventFlags {
-    let mut mask = 0;
-    if m.ctrl {
-        mask |= ffi::KCG_FLAG_CONTROL;
+/// Взводим сочетание только при нажатии, а не при отпускании части
+/// другого сочетания. Ctrl+Shift отпускают по одной клавише, в любом порядке.
+fn advance_tap(
+    armed: &mut Option<TapKind>,
+    previous: u64,
+    current: u64,
+    matched: Option<TapKind>,
+) -> Option<TapKind> {
+    let mask =
+        ffi::KCG_FLAG_CONTROL | ffi::KCG_FLAG_OPTION | ffi::KCG_FLAG_COMMAND | ffi::KCG_FLAG_SHIFT;
+    let prev = previous & mask;
+    let cur = current & mask;
+    if cur & !prev != 0 {
+        *armed = matched;
+    } else if cur == 0 && prev != 0 {
+        return armed.take();
     }
-    if m.shift {
-        mask |= ffi::KCG_FLAG_SHIFT;
-    }
-    if m.option {
-        mask |= ffi::KCG_FLAG_OPTION;
-    }
-    if m.cmd {
-        mask |= ffi::KCG_FLAG_COMMAND;
-    }
-    mask
+    None
 }
 
 /// Является ли активное приложение нами самими (диалог настроек):
@@ -1432,6 +1418,32 @@ fn is_terminal_like(app_id: &str, app_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modifier_pair_fires_once_when_last_key_is_released() {
+        let ctrl = ffi::KCG_FLAG_CONTROL;
+        let shift = ffi::KCG_FLAG_SHIFT;
+        for remaining in [ctrl, shift] {
+            let mut armed = None;
+            let convert = Some(TapKind::Convert);
+            assert_eq!(advance_tap(&mut armed, 0, ctrl, None), None);
+            assert_eq!(advance_tap(&mut armed, ctrl, ctrl | shift, convert), None);
+            assert_eq!(advance_tap(&mut armed, ctrl | shift, remaining, None), None);
+            assert_eq!(advance_tap(&mut armed, remaining, 0, None), convert);
+            assert_eq!(advance_tap(&mut armed, 0, 0, None), None);
+        }
+    }
+
+    #[test]
+    fn releasing_extra_modifiers_does_not_trigger_conversion() {
+        let mut armed = None;
+        let opt = ffi::KCG_FLAG_OPTION;
+        let both = opt | ffi::KCG_FLAG_SHIFT;
+        advance_tap(&mut armed, 0, opt, Some(TapKind::Convert));
+        advance_tap(&mut armed, opt, both, None);
+        advance_tap(&mut armed, both, opt, Some(TapKind::Convert));
+        assert_eq!(advance_tap(&mut armed, opt, 0, None), None);
+    }
 
     #[test]
     fn own_app_detection() {
@@ -1497,7 +1509,6 @@ mod tests {
         let hk = Hotkey::default(); // option
         assert!(hk.is_mod_only());
         let opt = ffi::KCG_FLAG_OPTION;
-        assert_eq!(hotkey_mod_mask(hk.mods), opt);
 
         // нажали option: не точное -> точное => взводится
         assert!(!mods_match(hk.mods, 0));
@@ -1505,7 +1516,7 @@ mod tests {
         // добавили cmd: точное -> не точное, option ещё нажат => без триггера
         let extra = opt | ffi::KCG_FLAG_COMMAND;
         assert!(!mods_match(hk.mods, extra));
-        assert!(extra & hotkey_mod_mask(hk.mods) != 0);
+
         // отпустили всё (flags = 0): mods_match уже false, триггер допустим
     }
 

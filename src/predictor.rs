@@ -328,14 +328,11 @@ impl Predictor {
         now: Instant,
     ) -> Decision {
         if layout_changed_by_user {
-            // Пользователь сам выбрал раскладку — доверяем ему, слово обрываем.
+            // Смена раскладки обнаруживается на первой клавише нового слова.
+            // Завершаем старое слово, затем обрабатываем эту же клавишу.
             self.reset_word();
             self.last_symbol = None;
-            self.last_event = Some(now);
-            return Decision::None;
-        }
-        // Пауза: слово считается оборванным, начинаем новое.
-        if let Some(t) = self.last_event {
+        } else if let Some(t) = self.last_event {
             if now.duration_since(t) > WORD_PAUSE {
                 self.reset_word();
             }
@@ -895,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_layout_change_resets_trust() {
+    fn manual_layout_change_starts_a_new_word_with_current_key() {
         let mut p = pred(PredictorConfig::default());
         let mut now = t0();
         type_word(
@@ -909,9 +906,43 @@ mod tests {
         now += Duration::from_millis(50);
         let d = p.feed_key(0x0C, false, Layout::Ru, true, &StaticKeymap, now);
         assert_eq!(d, Decision::None);
-        // Буфер сброшен: смена раскладки обрывает слово раньше, чем «q»
-        // попадёт в буфер.
-        assert!(p.buffer.is_empty());
+        assert_eq!(p.view(Layout::Ru).as_deref(), Some("й"));
+    }
+
+    fn type_after_layout_change(keys: &str, mut layout: Layout) -> String {
+        let mut p = Predictor::new(LangPair::load_embedded(), PredictorConfig::default());
+        let mut now = t0();
+        let mut text = String::new();
+        // Смена видна только на первой букве. Клавиши указаны по QWERTY.
+        for (i, c) in keys.chars().enumerate() {
+            let code = keycode_for(Layout::En, c).unwrap();
+            let (en, ru) = StaticKeymap.chars_for(code, false).unwrap();
+            text.push(if layout == Layout::En { en } else { ru }.unwrap());
+            now += Duration::from_millis(50);
+            if let Decision::SwitchAndFix {
+                layout: target,
+                replacement,
+                typed,
+            } = p.feed_key(code, false, layout, i == 0, &StaticKeymap, now)
+            {
+                for _ in 0..typed {
+                    text.pop().unwrap();
+                }
+                text.push_str(&replacement);
+                layout = target;
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn manual_layout_change_converts_entire_ghbdtn() {
+        assert_eq!(type_after_layout_change("ghbdtn", Layout::En), "привет");
+    }
+
+    #[test]
+    fn manual_layout_change_converts_entire_hello() {
+        assert_eq!(type_after_layout_change("hello", Layout::Ru), "hello");
     }
 
     #[test]
@@ -1377,7 +1408,7 @@ mod tests {
     #[test]
     fn symbol_conversion_toggles() {
         let mut p = pred(no_switch_cfg());
-        let mut now = t0();
+        let now = t0();
         // Shift+3 в RU-раскладке -> «№».
         p.feed_key(0x14, true, Layout::Ru, false, &StaticKeymap, now);
         assert_eq!(

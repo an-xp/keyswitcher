@@ -4,6 +4,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/ax_bridge.c");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=assets/clipboard_row.m");
 
     #[cfg(target_os = "macos")]
     {
@@ -12,6 +13,11 @@ fn main() {
             .warnings(true)
             .compile("ax_bridge");
 
+        cc::Build::new()
+            .file("assets/clipboard_row.m")
+            .flag("-fobjc-arc")
+            .compile("clipboard_row");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
         // Фреймворки, нужные для TIS/Carbon/AppKit/ApplicationServices/CoreGraphics.
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rustc-link-lib=framework=Carbon");

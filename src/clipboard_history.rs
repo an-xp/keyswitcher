@@ -104,6 +104,15 @@ impl ClipboardHistory {
         true
     }
 
+    /// Проверяем полный текст, поскольку одинаковые превью могут скрывать разные записи.
+    pub fn remove_matching(&mut self, index: usize, expected: &str) -> bool {
+        if self.get(index).is_some_and(|entry| entry.text == expected) {
+            self.entries.remove(index);
+            return true;
+        }
+        false
+    }
+
     /// Очищает историю.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -289,6 +298,32 @@ mod tests {
         assert!(!h.push_at(&huge, 1));
         assert!(h.push_at("ok", 1));
         assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn delete_only_matching_entry_and_reload() {
+        let path = tmp_path("delete-one");
+        let mut h = ClipboardHistory::new(5);
+        for text in ["старый", "текст\n1", "текст\n2"] {
+            h.push_at(text, 42);
+        }
+        assert!(!h.remove_matching(0, "текст\n1"));
+        assert!(!h.remove_matching(99, "старый"));
+        assert!(h.remove_matching(1, "текст\n1"));
+        h.save(&path);
+        let mut loaded = ClipboardHistory::new(5);
+        loaded.load(&path);
+        assert_eq!(
+            loaded
+                .entries()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>(),
+            ["текст\n2", "старый"]
+        );
+        assert!(loaded.remove_matching(1, "старый"));
+        assert!(loaded.remove_matching(0, "текст\n2"));
+        assert!(loaded.is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -311,6 +311,29 @@ mod tests {
     }
 
     #[test]
+    fn keep_restores_only_unexpired_layouts() {
+        for (elapsed, expected) in [(30, Layout::Ru), (60, Layout::En)] {
+            let mut sw = Switcher::new(Config {
+                default_layout: DefaultLayout::Keep,
+                idle_pause_seconds: 60,
+                ..cfg()
+            });
+            let mut sys = StubSystem::new();
+            sys.push_app("Notes", "List");
+            sys.set_current(Layout::Ru);
+            sw.step(&mut sys);
+            let notes = sys.active_window().unwrap().key();
+            sys.push_app("Safari", "Doc");
+            sys.set_current(Layout::En);
+            sw.step(&mut sys);
+            sw.history.get_mut(&notes).unwrap().saved_at -= Duration::from_secs(elapsed);
+            sys.reactivate(0);
+            sw.step(&mut sys);
+            assert_eq!(sys.current_layout(), expected, "elapsed={elapsed}");
+        }
+    }
+
+    #[test]
     fn auto_correct_disabled_is_noop() {
         let mut c = cfg();
         c.auto_correct = false;
