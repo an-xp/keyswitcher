@@ -94,6 +94,7 @@ struct SettingsUi {
     retro_check: Id,
     /// Чекбокс «спеллчек-подсказки» (spell_suggest).
     spell_check: Id,
+    correct_check: Id,
     /// Чекбокс «история буфера обмена» (clipboard_history).
     clip_check: Id,
     clip_limit: Id,
@@ -661,7 +662,7 @@ fn build_settings(controller: Id) -> SettingsUi {
     unsafe {
         let window: Id = msg_send![class!(NSWindow), alloc];
         let window: Id = msg_send![window,
-            initWithContentRect: rect(0.0, 0.0, 514.0, 612.0)
+            initWithContentRect: rect(0.0, 0.0, 514.0, 636.0)
             styleMask: 3u64 backing: 2u64 defer: 0i8
         ];
         let _: () = msg_send![window, setTitle: nsstring("Smartswitcher — настройки")];
@@ -715,17 +716,19 @@ fn build_settings(controller: Id) -> SettingsUi {
             let _: () = msg_send![line, setBoxType: 2isize];
             add(line);
         }
-        heading(573.0, "Раскладка и ввод");
-        let auto_check = checkbox(22.0, 546.0, 470.0, "Запоминать раскладку для каждого окна");
+        heading(597.0, "Раскладка и ввод");
+        let auto_check = checkbox(22.0, 570.0, 470.0, "Запоминать раскладку для каждого окна");
         let _: () = msg_send![auto_check, setTarget: controller];
         let _: () = msg_send![auto_check, setAction: sel!(onWindowMemoryChanged:)];
         let typing_check = checkbox(
             22.0,
-            522.0,
+            546.0,
             470.0,
             "Автоматически переключать раскладку при наборе",
         );
-        let retro_check = checkbox(22.0, 498.0, 470.0, "Исправлять уже набранные буквы");
+        let retro_check = checkbox(22.0, 522.0, 470.0, "Исправлять уже набранные буквы");
+        let correct_check = checkbox(22.0, 498.0, 470.0, "Автоматическое исправление слов");
+        let _: () = msg_send![correct_check, setToolTip: nsstring("После пробела исправлять опечатку, если найден только один вариант и текст у курсора проверен.")];
         let spell_check = checkbox(22.0, 474.0, 470.0, "Предлагать исправления опечаток");
         let sound_switch_check = checkbox(22.0, 450.0, 470.0, "Звук при переключении раскладки");
         let sound_suggest_check = checkbox(22.0, 426.0, 470.0, "Звук при показе подсказок");
@@ -790,6 +793,7 @@ fn build_settings(controller: Id) -> SettingsUi {
             auto_check,
             typing_check,
             spell_check,
+            correct_check,
             retro_check,
             clip_check,
             log_check,
@@ -834,6 +838,7 @@ fn fill_settings(s: &SettingsUi, cfg: &Config) {
         update_idle_controls(s);
         let _: () = msg_send![s.typing_check, setState: cfg.typing_detect as isize];
         let _: () = msg_send![s.retro_check, setState: cfg.retro_fix as isize];
+        let _: () = msg_send![s.correct_check, setState: cfg.spell_autocorrect as isize];
         let _: () = msg_send![s.spell_check, setState: cfg.spell_suggest as isize];
         let _: () = msg_send![s.clip_check, setState: cfg.clipboard_history as isize];
         let _: () = msg_send![s.log_check, setState: cfg.write_log as isize];
@@ -883,6 +888,7 @@ fn read_settings(s: &SettingsUi, base: &Config) -> Result<Config, &'static str> 
         let excl = nsstring_to_string(excl).unwrap_or_default();
         let typing: isize = msg_send![s.typing_check, state];
         let retro: isize = msg_send![s.retro_check, state];
+        let correct: isize = msg_send![s.correct_check, state];
         let spell: isize = msg_send![s.spell_check, state];
         let clip_history: isize = msg_send![s.clip_check, state];
         let write_log: isize = msg_send![s.log_check, state];
@@ -930,6 +936,7 @@ fn read_settings(s: &SettingsUi, base: &Config) -> Result<Config, &'static str> 
             typing_detect: typing == 1,
             retro_fix: retro == 1,
             spell_suggest: spell == 1,
+            spell_autocorrect: correct == 1,
             clipboard_history: clip_history == 1,
             write_log: write_log == 1,
             sound_switch: sound_switch == 1,

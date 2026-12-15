@@ -25,7 +25,6 @@
 //!   в «Универсальном доступе» режим печати включается без перезапуска;
 //! * приложения из `exclude_apps` и собственное окно настроек не трогаем.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, Hotkey, HotkeyMods};
@@ -63,11 +62,6 @@ const CLIP_POLL_INTERVAL: f64 = 0.03;
 /// Задержка перед восстановлением буфера после Cmd+V (приложение читает
 /// буфер асинхронно — ранняя замена вставила бы старый текст).
 const CLIP_RESTORE_DELAY: Duration = Duration::from_millis(350);
-/// Неудачных попыток получить каретку на приложение, прежде чем перейти
-/// на постоянный фолбек «у мыши»: AX-запрос имеет таймаут 0.1 c, и на
-/// приложениях без поддержки boundsForRange не должен повторяться вечно.
-const CARET_MAX_FAILS: u8 = 2;
-
 /// Режим буферного конвейера конверации/подсказок для выделения.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClipPhase {
@@ -155,9 +149,8 @@ pub struct TypingPipeline {
     /// Кэш активного приложения из tick() — AX-вызовы в колбэке тапа
     /// запрещены (синхронный обмен с таймаутом 0.25 c тормозит печать).
     current_app: Option<(String, String)>,
-    /// Неудачные попытки получить границы каретки по ID приложения:
-    /// после `CARET_MAX_FAILS` попап всегда позиционируется у мыши.
-    caret_fails: HashMap<String, u8>,
+    autocorrect: bool,
+    pending_word: Option<(CommittedWord, Layout, i64)>,
     /// CGEventSource для наших пост-событий (CombinedSessionState).
     posting_source: ffi::CGEventSourceRef,
     /// Порт тапа (для ре-включения после DisabledByTimeout).
@@ -226,7 +219,8 @@ impl TypingPipeline {
             panel_shown_at: None,
             panel_app: None,
             current_app: None,
-            caret_fails: HashMap::new(),
+            autocorrect: config.spell_autocorrect,
+            pending_word: None,
             posting_source,
             tap_port: core::ptr::null_mut(),
             tap_source: core::ptr::null_mut(),
@@ -337,6 +331,7 @@ impl TypingPipeline {
         self.hotkey = config.convert_hotkey;
         self.suggest_hotkey = config.suggest_hotkey;
         self.spell = spell_cfg(config);
+        self.autocorrect = config.spell_autocorrect;
         self.sound_switch = config.sound_switch;
         self.sound_suggest = config.sound_suggest;
         // Хоткей работает независимо от typing_detect, поэтому слова
@@ -509,46 +504,36 @@ impl TypingPipeline {
         {
             self.apply_switch(current_layout, layout, &replacement, typed);
         } else if let Some(word) = committed {
-            self.maybe_suggest(&word, current_layout);
+            if (self.spell.enabled || self.autocorrect)
+                && word.sep == Some(' ')
+                && !word.auto_switched
+                && self.clip.is_none()
+            {
+                if let Some(pid) = self.system.frontmost_pid() {
+                    if self.arm_convert_timer(0.035, 0.0) {
+                        self.pending_word = Some((word, current_layout, pid));
+                    }
+                }
+            }
         }
         event
     }
 
-    /// Точка привязки попапа `(x, y)` — левый нижний угол каретки
-    /// (координаты CG/AX). `None` — каретка недоступна: лимит неудач
-    /// для приложения исчерпан либо AX не ответил (фолбек — позиция мыши).
-    ///
-    /// Проектное правило — «без AX в колбэке тапа» — здесь нарушается
-    /// осознанно: запрос уходит только при зафиксированном слове с
-    /// вариантами исправления (редкое событие), таймаут моста 0.1 c, а
-    /// после `CARET_MAX_FAILS` неудач приложение больше не опрашивается.
-    fn caret_anchor(&mut self) -> Option<(f64, f64)> {
+    /// Сначала границы слова, затем каретка. Следующее слово снова пробует AX.
+    fn caret_anchor(&mut self, back: usize) -> Option<(f64, f64)> {
         let pid = self.system.frontmost_pid()?;
-        let key = self
-            .current_app
-            .as_ref()
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| format!("pid:{pid}"));
-        if self.caret_fails.get(&key).copied().unwrap_or(0) >= CARET_MAX_FAILS {
-            return None;
-        }
-        match ax_caret_bounds(pid) {
-            Some((x, y, _w, h)) if h > 0.0 => Some((x, y + h)),
-            _ => {
-                let fails = self.caret_fails.entry(key).or_insert(0);
-                *fails += 1;
-                log::debug!("каретка: границы недоступны (попытка {fails}) — фолбек на мышь");
+        let (x, y, _, h) = ax_caret_bounds(pid, back).or_else(|| {
+            if back > 0 {
+                ax_caret_bounds(pid, 0)
+            } else {
                 None
             }
-        }
+        })?;
+        Some((x, y + h))
     }
 
-    /// Спеллчек зафиксированного слова и показ попапа при наличии вариантов.
-    fn maybe_suggest(&mut self, word: &CommittedWord, current: Layout) {
+    fn maybe_suggest(&mut self, word: &CommittedWord, current: Layout, pid: i64) {
         self.pending_fixes.clear();
-        if !self.spell.enabled || word.sep != Some(' ') || word.auto_switched {
-            return;
-        }
         let (typed_view, other_view) = match current {
             Layout::En => (word.view_en.as_deref(), word.view_ru.as_deref()),
             Layout::Ru => (word.view_ru.as_deref(), word.view_en.as_deref()),
@@ -557,12 +542,28 @@ impl TypingPipeline {
         let Some(typed_view) = typed_view else {
             return;
         };
-        let suggestions =
-            spell::suggestions(self.predictor.langs(), typed_view, other_view, &self.spell);
+        let mut suggestions = spelling_candidates(
+            self.predictor.langs(),
+            typed_view,
+            other_view,
+            &self.spell,
+            self.autocorrect,
+        );
         if suggestions.is_empty() {
             return;
         }
 
+        let expected = format!("{typed_view} ");
+        let auto = self.autocorrect
+            && word.typed == typed_view.chars().count()
+            && unique_typo(&suggestions)
+            && crate::macos::system::ax_prefix(pid).is_some_and(|p| verified_suffix(&p, &expected))
+            && self.system.frontmost_pid() == Some(pid)
+            && self.current_layout() == current;
+        if !auto && !self.spell.enabled {
+            return;
+        }
+        suggestions.truncate(self.spell.max_suggestions);
         // «Рецепты»: стереть слово+пробел, ввести вариант+пробел.
         // Конвертации раскладки — с переключением (как хоткей конвертации).
         let sep = word.sep.unwrap_or(' ');
@@ -577,14 +578,21 @@ impl TypingPipeline {
                 }),
             })
             .collect();
+        if auto {
+            self.apply_suggest_fix(0);
+            return;
+        }
         let labels: Vec<String> = suggestions
             .iter()
             .enumerate()
             .map(|(i, s)| format!("{}  {}", i + 1, s.text))
             .collect();
 
-        let anchor = self.caret_anchor();
-        self.suggest_panel.show(&labels, anchor);
+        let anchor = self.caret_anchor(expected.encode_utf16().count());
+        if !self.suggest_panel.show(&labels, anchor) {
+            self.hide_suggest_panel();
+            return;
+        }
         self.panel_visible = true;
         self.panel_shown_at = Some(Instant::now());
         self.panel_app = self.current_app.clone();
@@ -713,6 +721,7 @@ impl TypingPipeline {
 
     /// Останавливает и освобождает таймер конвертации.
     fn cancel_pending_input(&mut self) {
+        self.pending_word = None;
         // Не прерываем восстановление буфера после уже выполненной вставки.
         if !self.convert_timer.is_null()
             && !matches!(self.clip.as_ref().map(|c| &c.phase), Some(ClipPhase::Paste))
@@ -735,6 +744,12 @@ impl TypingPipeline {
 
     /// Срабатывание таймера конвертации (main run loop, вне колбэка тапа).
     fn on_convert_timer(&mut self) {
+        if let Some((word, layout, pid)) = self.pending_word.take() {
+            if !self.excluded && self.system.frontmost_pid() == Some(pid) {
+                self.maybe_suggest(&word, layout, pid);
+            }
+            return;
+        }
         if self.clip.is_some() {
             self.on_clip_poll();
             return;
@@ -1022,8 +1037,11 @@ impl TypingPipeline {
             .map(|(i, s)| format!("{}  {}", i + 1, s.text))
             .collect();
 
-        let anchor = self.caret_anchor();
-        self.suggest_panel.show(&labels, anchor);
+        let anchor = self.caret_anchor(0);
+        if !self.suggest_panel.show(&labels, anchor) {
+            self.hide_suggest_panel();
+            return false;
+        }
         self.panel_visible = true;
         self.panel_shown_at = Some(Instant::now());
         self.panel_app = self.current_app.clone();
@@ -1372,6 +1390,9 @@ extern "C" fn tap_callback(
             core::ptr::null_mut()
         }
         LEFT_MOUSE_DOWN => {
+            if pipeline.panel_visible && !pipeline.suggest_panel.contains_mouse() {
+                pipeline.hide_suggest_panel();
+            }
             pipeline.previous_conversion = None;
             pipeline.cancel_pending_input();
             pipeline.predictor.forget_last();
@@ -1382,6 +1403,31 @@ extern "C" fn tap_callback(
         ffi::KCG_EVENT_FLAGS_CHANGED => pipeline.on_flags_changed(event),
         _ => event,
     }
+}
+
+fn spelling_candidates(
+    langs: &crate::predictor::LangPair,
+    typed: &str,
+    other: Option<&str>,
+    cfg: &SpellConfig,
+    auto: bool,
+) -> Vec<spell::Suggestion> {
+    let mut search = cfg.clone();
+    // Лимит отображения 1 не должен скрывать неоднозначность исправления.
+    if auto {
+        search.max_suggestions = search.max_suggestions.max(2);
+    }
+    spell::suggestions(langs, typed, other, &search)
+}
+
+fn unique_typo(items: &[spell::Suggestion]) -> bool {
+    matches!(items, [s] if s.kind == SuggestionKind::Typo)
+}
+
+fn verified_suffix(prefix: &str, expected: &str) -> bool {
+    prefix
+        .strip_suffix(expected)
+        .is_some_and(|before| before.is_empty() || before.ends_with(char::is_whitespace))
 }
 
 /// Проекция Config → настройки предиктора.
@@ -1618,5 +1664,41 @@ mod tests {
         assert!(!s.enabled);
         assert_eq!(s.min_chars, 1);
         assert_eq!(s.max_suggestions, 9);
+    }
+}
+
+#[cfg(test)]
+mod autocorrect_tests {
+    use super::*;
+    #[test]
+    fn display_limit_does_not_make_an_ambiguous_typo_unique() {
+        let langs = crate::predictor::LangPair::load_embedded();
+        let cfg = SpellConfig {
+            max_suggestions: 1,
+            ..SpellConfig::default()
+        };
+        let choices = spelling_candidates(&langs, "кошкя", None, &cfg, true);
+        assert_eq!(choices.len(), 2, "{choices:?}");
+        assert!(!unique_typo(&choices));
+        assert!(unique_typo(&spelling_candidates(
+            &langs,
+            "орфаграфия",
+            None,
+            &cfg,
+            true
+        )));
+        assert!(!unique_typo(&[spell::Suggestion {
+            text: "hello".into(),
+            kind: SuggestionKind::Layout,
+            freq: 100
+        }]));
+    }
+
+    #[test]
+    fn only_fix_the_complete_word_immediately_before_the_caret() {
+        assert!(verified_suffix("это рабоатет ", "рабоатет "));
+        assert!(!verified_suffix("зарабоатет ", "рабоатет "));
+        assert!(!verified_suffix("рабоатет а", "рабоатет "));
+        assert!(!verified_suffix("рабоатет", "рабоатет "));
     }
 }

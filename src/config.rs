@@ -282,6 +282,7 @@ pub struct Config {
     pub suggest_hotkey: Hotkey,
     /// Спеллчек-подсказки: попап с вариантами исправления по завершении слова.
     pub spell_suggest: bool,
+    pub spell_autocorrect: bool,
     /// Минимальная длина слова для спеллчек-подсказок.
     pub spell_min_chars: usize,
     /// Сколько вариантов исправления показывать (1..9).
@@ -312,6 +313,7 @@ impl Default for Config {
             convert_hotkey: Hotkey::default(),
             suggest_hotkey: Hotkey::cmd_tap(),
             spell_suggest: true,
+            spell_autocorrect: false,
             spell_min_chars: 4,
             spell_max_suggestions: 5,
             sound_switch: true,
@@ -412,7 +414,7 @@ impl Config {
              suggest_hotkey = {}\n\n\
              # Спеллчек-подсказки: после разделителя показывать попап с вариантами\n\
              # исправления, если слово похоже на опечатку (клик или цифры 1-9)\n\
-             spell_suggest = {}\n\n\
+             spell_suggest = {}\nspell_autocorrect = {}\n\n\
              # Минимальная длина слова для спеллчек-подсказок\n\
              spell_min_chars = {}\n\n\
              # Сколько вариантов исправления показывать (1..9)\n\
@@ -439,6 +441,7 @@ impl Config {
             self.convert_hotkey.to_display_string(),
             self.suggest_hotkey.to_display_string(),
             self.spell_suggest,
+            self.spell_autocorrect,
             self.spell_min_chars,
             self.spell_max_suggestions,
             self.sound_switch,
@@ -517,6 +520,11 @@ impl Config {
                 "spell_suggest" => {
                     if let Some(b) = parse_bool(value) {
                         cfg.spell_suggest = b;
+                    }
+                }
+                "spell_autocorrect" => {
+                    if let Some(b) = parse_bool(value) {
+                        cfg.spell_autocorrect = b;
                     }
                 }
                 "spell_min_chars" => {
@@ -602,6 +610,7 @@ mod tests {
         assert!(cfg.suggest_hotkey.is_mod_only());
         // Спеллчек-подсказки включены по умолчанию.
         assert!(cfg.spell_suggest);
+        assert!(!cfg.spell_autocorrect);
         assert_eq!(cfg.spell_min_chars, 4);
         assert_eq!(cfg.spell_max_suggestions, 5);
         // История буфера обмена включена, 50 записей.
@@ -834,6 +843,7 @@ idle_pause_seconds = -5
             convert_hotkey: Hotkey::parse("ctrl+shift+f13").unwrap(),
             suggest_hotkey: Hotkey::parse("ctrl+space").unwrap(),
             spell_suggest: false,
+            spell_autocorrect: true,
             spell_min_chars: 5,
             spell_max_suggestions: 7,
             sound_switch: false,
@@ -854,6 +864,7 @@ idle_pause_seconds = -5
         assert_eq!(reloaded.convert_hotkey, original.convert_hotkey);
         assert_eq!(reloaded.suggest_hotkey, original.suggest_hotkey);
         assert_eq!(reloaded.spell_suggest, original.spell_suggest);
+        assert!(reloaded.spell_autocorrect);
         assert_eq!(reloaded.spell_min_chars, original.spell_min_chars);
         assert_eq!(
             reloaded.spell_max_suggestions,

@@ -25,10 +25,13 @@ type Id = *mut Object;
 
 const NIL: Id = std::ptr::null_mut();
 
-/// Ширина панели (под «1 длинноеслово» + запас).
-const WIDTH: f64 = 220.0;
+extern "C" {
+    fn ss_style_panel(panel: Id);
+    fn ss_label_width(label: Id) -> f64;
+    fn ss_inside_panel(panel: Id) -> bool;
+}
 /// Высота строки-кнопки.
-const ROW_H: f64 = 22.0;
+const ROW_H: f64 = 26.0;
 /// Внутренний отступ контента.
 const PAD: f64 = 6.0;
 /// Зазор между строкой текста и панелью.
@@ -81,7 +84,7 @@ impl SuggestPanel {
             // Borderless(0) | NonactivatingPanel(1 << 7).
             let panel: Id = msg_send![
                 panel,
-                initWithContentRect: rect(0.0, 0.0, WIDTH, 60.0)
+                initWithContentRect: rect(0.0, 0.0, 80.0, 60.0)
                 styleMask: 128u64
                 backing: 2u64 // NSBackingStoreBuffered
                 defer: 0i8
@@ -93,8 +96,7 @@ impl SuggestPanel {
             let _: () = msg_send![panel, setHidesOnDeactivate: 0i8];
             let _: () = msg_send![panel, setBecomesKeyOnlyIfNeeded: 1i8];
             let _: () = msg_send![panel, setOpaque: 0i8];
-            let bg: Id = msg_send![class!(NSColor), windowBackgroundColor];
-            let _: () = msg_send![panel, setBackgroundColor: bg];
+            ss_style_panel(panel);
             // CanJoinAllSpaces(1) | IgnoresCycle(16).
             let _: () = msg_send![panel, setCollectionBehavior: 17usize];
             Self {
@@ -116,12 +118,16 @@ impl SuggestPanel {
     /// Показывает панель в точке привязки `caret` `(x, y)` — левый нижний
     /// угол каретки (координаты CG/AX). `None` — у указателя мыши
     /// (правее-ниже курсора), как раньше. Только main-поток.
-    pub(crate) fn show(&mut self, labels: &[String], caret: Option<(f64, f64)>) {
+    pub(crate) fn show(&mut self, labels: &[String], caret: Option<(f64, f64)>) -> bool {
         // Safety: работа с AppKit на main-потоке. Пул — как в new():
         // autoreleased NSString/шрифты не должны течь в headless-режиме.
         let _pool = AutoReleasePool::new();
         unsafe {
-            self.rebuild_rows(labels);
+            let width = labels
+                .iter()
+                .map(|s| ss_label_width(nsstring(s)))
+                .fold(0.0, f64::max)
+                + 2.0 * PAD;
             let height = ROW_H * labels.len().clamp(1, 9) as f64 + 2.0 * PAD;
 
             // Точка привязки в «экранных» координатах CG/AX (origin — левый
@@ -131,7 +137,7 @@ impl SuggestPanel {
                 None => {
                     let Some(p) = crate::macos::system::ax_mouse_location() else {
                         log::warn!("попап: позиция каретки и мыши недоступна");
-                        return;
+                        return false;
                     };
                     p
                 }
@@ -144,7 +150,7 @@ impl SuggestPanel {
             let Some((flip_h, dx, dy, dw, dh)) = crate::macos::system::ax_display_geometry(mx, my)
             else {
                 log::warn!("попап: геометрия дисплеев недоступна");
-                return;
+                return false;
             };
 
             // Под точкой привязки (чуть ниже); если не влезает — над ней;
@@ -154,10 +160,11 @@ impl SuggestPanel {
                 top_quartz = my - GAP - height;
             }
             top_quartz = top_quartz.clamp(dy, (dy + dh - height).max(dy));
-            let x = mx.clamp(dx, (dx + dw - WIDTH).max(dx));
+            let width = width.min(dw);
+            let x = mx.clamp(dx, (dx + dw - width).max(dx));
             // AX/CG считает y вниз от верхнего края — AppKit вверх от нижнего.
             let top_appkit = flip_h - top_quartz;
-            let frame = rect(x, top_appkit - height, WIDTH, height);
+            let frame = rect(x, top_appkit - height, width, height);
             let anchor_src = if caret.is_some() {
                 "каретка"
             } else {
@@ -170,8 +177,15 @@ impl SuggestPanel {
                 frame.y
             );
             let _: () = msg_send![self.panel, setFrame: frame display: 0i8];
+            self.rebuild_rows(labels, width);
             let _: () = msg_send![self.panel, orderFrontRegardless];
+            let _: () = msg_send![self.panel, invalidateShadow];
+            true
         }
+    }
+
+    pub(crate) fn contains_mouse(&self) -> bool {
+        unsafe { ss_inside_panel(self.panel) }
     }
 
     /// Прячет панель (кнопки остаются для следующего показа). Только main-поток.
@@ -185,15 +199,15 @@ impl SuggestPanel {
     /// Пересобирает строки-кнопки под новый список подсказок.
     ///
     /// Safety: main-поток.
-    unsafe fn rebuild_rows(&mut self, labels: &[String]) {
+    unsafe fn rebuild_rows(&mut self, labels: &[String], width: f64) {
         self.clear_rows();
         let content: Id = msg_send![self.panel, contentView];
-        let font: Id = msg_send![class!(NSFont), systemFontOfSize: 12.0f64];
+        let font: Id = msg_send![class!(NSFont), systemFontOfSize: 13.0f64];
         for (i, label) in labels.iter().enumerate() {
-            let b: Id = msg_send![class!(NSButton), alloc];
+            let b: Id = msg_send![class!(SSSuggestionButton), alloc];
             let b: Id = msg_send![
                 b,
-                initWithFrame: rect(PAD, PAD + i as f64 * ROW_H, WIDTH - 2.0 * PAD, ROW_H)
+                initWithFrame: rect(PAD, PAD + (labels.len()-1-i) as f64 * ROW_H, width - 2.0 * PAD, ROW_H)
             ];
             let _: () = msg_send![b, setTitle: nsstring(label)];
             let _: () = msg_send![b, setFont: font];

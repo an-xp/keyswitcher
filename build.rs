@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/ax_bridge.c");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/clipboard_row.m");
+    println!("cargo:rerun-if-changed=assets/suggestion.m");
 
     #[cfg(target_os = "macos")]
     {
@@ -15,6 +16,7 @@ fn main() {
 
         cc::Build::new()
             .file("assets/clipboard_row.m")
+            .file("assets/suggestion.m")
             .flag("-fobjc-arc")
             .compile("clipboard_row");
         println!("cargo:rustc-link-lib=framework=QuartzCore");

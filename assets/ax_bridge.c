@@ -147,7 +147,7 @@ char *ax_bridge_copy_selected_text(pid_t pid) {
  * поддерживает boundsForRange, таймаут).
  */
 int ax_bridge_copy_caret_bounds(
-    pid_t pid,
+    pid_t pid, long back,
     double *out_x, double *out_y, double *out_w, double *out_h) {
     if (out_x == NULL || out_y == NULL || out_w == NULL || out_h == NULL) {
         return 0;
@@ -182,6 +182,16 @@ int ax_bridge_copy_caret_bounds(
         CFRelease(rangeValue);
         CFRelease(element);
         return 0;
+    }
+
+    /* Prefer the actual word; some editors only expose a caret. */
+    if (back > 0 && range.length == 0 && range.location >= back) {
+        CFRange word = CFRangeMake(range.location - back, back - 1);
+        AXValueRef wordRange = AXValueCreate(kAXValueCFRangeType, &word);
+        if (wordRange) {
+            CFRelease(rangeValue);
+            rangeValue = wordRange;
+        }
     }
 
     /* Экранные границы диапазона (AXValue типа CGRect). */
