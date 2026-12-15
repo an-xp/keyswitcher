@@ -284,3 +284,50 @@ int ax_bridge_display_geometry(
     *out_dh = (double)CGRectGetHeight(best);
     return 1;
 }
+
+/* Read at most 128 UTF-16 units before an empty selection. An empty
+ * result means "do nothing"; NULL means the editor has no AX text API. */
+char *ax_bridge_prefix(pid_t pid) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return NULL;
+    AXUIElementSetMessagingTimeout(app, (Float32)kAXTimeout);
+    AXUIElementRef el = NULL;
+    CFTypeRef range = NULL, value = NULL, role = NULL;
+    AXValueRef request = NULL;
+    CFRange caret;
+    char *result = NULL;
+    AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, (CFTypeRef *)&el);
+    if (!el) goto done;
+    AXUIElementCopyAttributeValue(el, kAXSubroleAttribute, &role);
+    if (role && CFEqual(role, kAXSecureTextFieldSubrole)) goto skip;
+    AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute, &range);
+    if (!range || CFGetTypeID(range) != AXValueGetTypeID() ||
+        !AXValueGetValue((AXValueRef)range, kAXValueCFRangeType, &caret)) goto done;
+    if (caret.length || caret.location <= 0) goto skip;
+    CFIndex len = caret.location > 128 ? 128 : caret.location;
+    CFRange part = CFRangeMake(caret.location - len, len);
+    request = AXValueCreate(kAXValueCFRangeType, &part);
+    if (!request) goto skip;
+    AXUIElementCopyParameterizedAttributeValue(el, kAXStringForRangeParameterizedAttribute, request, &value);
+    if (!value) {
+        AXUIElementCopyAttributeValue(el, kAXValueAttribute, &value);
+        if (!value || CFGetTypeID(value) != CFStringGetTypeID()) goto done;
+        if (CFStringGetLength(value) < caret.location) goto skip;
+        CFStringRef slice = CFStringCreateWithSubstring(NULL, value, part);
+        CFRelease(value);
+        value = slice;
+    }
+    if (!value || CFGetTypeID(value) != CFStringGetTypeID() || CFStringGetLength(value) != len) goto skip;
+    result = cfstring_to_utf8_cstr(value);
+    if (result) goto done;
+skip:
+    result = strdup("");
+done:
+    if (value) CFRelease(value);
+    if (request) CFRelease(request);
+    if (range) CFRelease(range);
+    if (role) CFRelease(role);
+    if (el) CFRelease(el);
+    CFRelease(app);
+    return result;
+}

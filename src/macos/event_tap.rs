@@ -42,8 +42,10 @@ use crate::predictor::{CommittedWord, Decision, Predictor, PredictorConfig};
 use crate::spell::{self, SpellConfig, SuggestionKind};
 
 /// Маска событий тапа: keyDown + flagsChanged.
-const TAP_MASK: ffi::CGEventMask =
-    (1 << ffi::KCG_EVENT_KEY_DOWN as u64) | (1 << ffi::KCG_EVENT_FLAGS_CHANGED as u64);
+const LEFT_MOUSE_DOWN: u32 = 1;
+const TAP_MASK: ffi::CGEventMask = (1 << LEFT_MOUSE_DOWN)
+    | (1 << ffi::KCG_EVENT_KEY_DOWN as u64)
+    | (1 << ffi::KCG_EVENT_FLAGS_CHANGED as u64);
 /// Лимит UTF-16-единиц на одно unicode-событие (поле события ограничено ~20).
 const UNICODE_CHUNK: usize = 20;
 /// Время жизни попапа подсказок без взаимодействия.
@@ -126,6 +128,7 @@ pub struct TypingPipeline {
     keymap: RuntimeKeymap,
     /// Конвертер текста EN↔RU (для выделенного текста).
     converter: LayoutConverter,
+    previous_conversion: Option<String>,
     system: MacSystem,
     /// Проекция конфигурации, обновляется из tick().
     typing_detect: bool,
@@ -208,6 +211,7 @@ impl TypingPipeline {
             ),
             keymap,
             converter,
+            previous_conversion: None,
             system: MacSystem::new(),
             typing_detect: config.typing_detect,
             retro_fix: config.retro_fix,
@@ -349,6 +353,11 @@ impl TypingPipeline {
                 || config.is_excluded(&win.app_name);
             active = Some((win.app_id, win.app_name));
         }
+        if self.current_app != active {
+            self.previous_conversion = None;
+            self.cancel_pending_input();
+            self.predictor.forget_last();
+        }
         self.current_app = active.clone();
 
         // Попап подсказок: закрываем при исключении, таймауте и смене
@@ -384,6 +393,7 @@ impl TypingPipeline {
         if state_id != i64::from(ffi::KCG_EVENT_SOURCE_STATE_HID) {
             return event;
         }
+        self.cancel_pending_input();
         // Любая клавиша отменяет одиночное нажатие модификатора.
         self.mod_tap_armed = None;
         self.flags = unsafe { ffi::CGEventGetFlags(event) };
@@ -394,6 +404,9 @@ impl TypingPipeline {
         };
 
         let convert = !self.excluded && self.hotkey_matches(keycode);
+        if !convert {
+            self.previous_conversion = None;
+        }
         if unsafe { ffi::CGEventGetIntegerValueField(event, ffi::KCG_KEYBOARD_EVENT_AUTOREPEAT) }
             == 1
         {
@@ -457,7 +470,7 @@ impl TypingPipeline {
             | ffi::KCG_FLAG_COMMAND
             | ffi::KCG_FLAG_NUMERIC_PAD;
         if self.flags & disallowed != 0 {
-            self.predictor.reset_word();
+            self.predictor.forget_last();
             return event;
         }
 
@@ -699,6 +712,16 @@ impl TypingPipeline {
     }
 
     /// Останавливает и освобождает таймер конвертации.
+    fn cancel_pending_input(&mut self) {
+        // Не прерываем восстановление буфера после уже выполненной вставки.
+        if !self.convert_timer.is_null()
+            && !matches!(self.clip.as_ref().map(|c| &c.phase), Some(ClipPhase::Paste))
+        {
+            self.stop_convert_timer();
+            self.clip = None;
+        }
+    }
+
     fn stop_convert_timer(&mut self) {
         if self.convert_timer.is_null() {
             return;
@@ -726,6 +749,7 @@ impl TypingPipeline {
     /// Конвертация выделения; при отсутствии выделения — последнего слова.
     fn convert_selection_or_word(&mut self) {
         if self.convert_selection() {
+            self.previous_conversion = None;
             return;
         }
         if self.start_clip_convert(ClipPurpose::Convert) {
@@ -841,6 +865,7 @@ impl TypingPipeline {
     /// Буфер изменился при цели Convert: конвертируем скопированное,
     /// записываем обратно и вставляем.
     fn on_clip_copied_convert(&mut self, mut clip: ClipConvert, count: isize) {
+        self.previous_conversion = None;
         let copied = pasteboard::string();
         let Some((converted, target)) = copied.as_deref().and_then(|s| self.converter.convert(s))
         else {
@@ -888,6 +913,7 @@ impl TypingPipeline {
     /// Буфер изменился при цели Suggest: показываем попап вариантов для
     /// скопированного слова и переходим к восстановлению буфера (без вставки).
     fn on_clip_copied_suggest(&mut self, mut clip: ClipConvert, count: isize) {
+        self.previous_conversion = None;
         let copied = pasteboard::string();
         if let Some(word) = copied.as_deref() {
             self.show_word_suggestions(word);
@@ -1016,6 +1042,38 @@ impl TypingPipeline {
     /// Хоткей-конвертация последнего слова в другую раскладку
     /// (с переключением раскладки — как Punto).
     fn convert_last_word(&mut self) {
+        if self.excluded {
+            return;
+        }
+        let Some(pid) = self.system.frontmost_pid() else {
+            return;
+        };
+        let previous = self.previous_conversion.take();
+        if let Some(prefix) = crate::macos::system::ax_prefix(pid) {
+            self.predictor.forget_last();
+            let Some((count, text, target)) = self
+                .converter
+                .repeat_or_convert(&prefix, previous.as_deref())
+            else {
+                return;
+            };
+            if self.system.frontmost_pid() != Some(pid) {
+                return;
+            }
+            // Safety: delete only the verified suffix of the focused field.
+            unsafe {
+                self.post_backspaces(count);
+                if self.system.set_layout(target) {
+                    self.post_text(&text, target);
+                } else {
+                    self.post_unicode(&text);
+                }
+            }
+            self.previous_conversion = Some(text);
+            self.last_layout = Some(target);
+            return;
+        }
+        // Editors without AX text support: use uninterrupted typing only.
         let current = self.current_layout();
         let target = match current {
             Layout::En => Layout::Ru,
@@ -1312,6 +1370,13 @@ extern "C" fn tap_callback(
             // Secure Input/таймаут: молчаливо поднимаем тап обратно.
             unsafe { ffi::CGEventTapEnable(pipeline.tap_port, true) };
             core::ptr::null_mut()
+        }
+        LEFT_MOUSE_DOWN => {
+            pipeline.previous_conversion = None;
+            pipeline.cancel_pending_input();
+            pipeline.predictor.forget_last();
+            pipeline.mod_tap_armed = None;
+            event
         }
         ffi::KCG_EVENT_KEY_DOWN => pipeline.on_key_down(event),
         ffi::KCG_EVENT_FLAGS_CHANGED => pipeline.on_flags_changed(event),

@@ -39,6 +39,47 @@ impl LayoutConverter {
         Self { en_to_ru, ru_to_en }
     }
 
+    /// Повторный Option восстанавливает границы предыдущей замены только
+    /// при совпадении текста у курсора. Запятая в hf,jnftn — это буква «б».
+    pub fn repeat_or_convert(
+        &self,
+        prefix: &str,
+        previous: Option<&str>,
+    ) -> Option<(usize, String, Layout)> {
+        if let Some(text) = previous.filter(|s| prefix.ends_with(s)) {
+            if let Some((replacement, target)) = self.convert(text) {
+                return Some((text.chars().count(), replacement, target));
+            }
+        }
+        self.at_caret(prefix)
+    }
+
+    /// Берём только слово слева от каретки. Раскладка определяется по тексту.
+    pub fn at_caret(&self, prefix: &str) -> Option<(usize, String, Layout)> {
+        let end = prefix.trim_end_matches(' ');
+        let last = end.chars().next_back()?;
+        if !last.is_alphabetic() && end == prefix {
+            for (map, target) in [(&self.en_to_ru, Layout::Ru), (&self.ru_to_en, Layout::En)] {
+                if let Some(ch) = map.get(&last) {
+                    return Some((1, ch.to_string(), target));
+                }
+            }
+        }
+        let word = end
+            .rsplit(|c: char| !c.is_alphabetic() && c != '-' && c != '\'')
+            .next()?;
+        if word.is_empty() || (word.len() == end.len() && prefix.encode_utf16().count() >= 128) {
+            return None;
+        }
+        let (mut text, target) = self.convert(word)?;
+        text.push_str(&prefix[end.len()..]);
+        Some((
+            word.chars().count() + prefix.len() - end.len(),
+            text,
+            target,
+        ))
+    }
+
     /// Конвертирует текст в другую раскладку. Возвращает конвертированный
     /// текст и целевую раскладку (раскладка результата). `None` — конвертировать
     /// нечего: нет ни латинских, ни кириллических букв либо текст не изменился.
@@ -133,5 +174,76 @@ mod tests {
     fn empty_and_unconvertible() {
         assert_eq!(convert(""), None);
         assert_eq!(convert("!!! ???"), None);
+    }
+}
+
+#[cfg(test)]
+mod caret_tests {
+    use super::*;
+    use crate::keymap::StaticKeymap;
+    #[test]
+    fn option_respects_caret_and_preserves_neighbors() {
+        let c = LayoutConverter::new(&StaticKeymap);
+        for (prefix, expected) in [
+            ("а у тебя в первом был E", "а у тебя в первом был У"),
+            ("был Е", "был T"),
+            ("😀 был ghbdtn ", "😀 был привет "),
+            ("был привет", "был ghbdtn"),
+        ] {
+            let (n, replacement, _) = c.at_caret(prefix).unwrap();
+            let mut left = prefix.to_owned();
+            for _ in 0..n {
+                left.pop();
+            }
+            assert_eq!(format!("{left}{replacement}&&?"), format!("{expected}&&?"));
+        }
+    }
+    #[test]
+    fn repeat_option_keeps_punctuation_inside_converted_word() {
+        let c = LayoutConverter::new(&StaticKeymap);
+        for word in [
+            "работает",
+            "работает ",
+            "люблю",
+            "жизнь",
+            "съешь",
+            "Работает",
+        ] {
+            let (_, en, _) = c.repeat_or_convert(word, None).unwrap();
+            if word == "работает" {
+                assert_eq!(en, "hf,jnftn");
+            }
+            let prefix = format!("всё {en}");
+            assert_eq!(
+                c.repeat_or_convert(&prefix, Some(&en)),
+                Some((en.chars().count(), word.to_owned(), Layout::Ru))
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_comma_is_a_boundary() {
+        let c = LayoutConverter::new(&StaticKeymap);
+        assert_eq!(
+            c.repeat_or_convert("test,ghbdtn", Some("hf,jnftn")),
+            Some((6, "привет".to_owned(), Layout::Ru))
+        );
+    }
+
+    #[test]
+    fn option_converts_erp_before_question_mark() {
+        let c = LayoutConverter::new(&StaticKeymap);
+        let (count, text, target) = c.at_caret("был УКЗ").unwrap();
+        assert_eq!(
+            (count, format!("{text}?"), target),
+            (3, "ERP?".to_owned(), Layout::En)
+        );
+    }
+    #[test]
+    fn option_skips_empty_and_truncated_prefixes() {
+        let c = LayoutConverter::new(&StaticKeymap);
+        for prefix in ["", "  ", &"a".repeat(128)] {
+            assert_eq!(c.at_caret(prefix), None);
+        }
     }
 }

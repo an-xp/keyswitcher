@@ -332,6 +332,7 @@ extern "C" {
     /// Заголовок фокусного окна процесса `pid` (malloc'ная UTF-8 строка) или NULL.
     fn ax_bridge_copy_title(pid: i32) -> *const c_char;
     /// Выделенный текст фокусного элемента `pid` (malloc'ная UTF-8 строка) или NULL.
+    fn ax_bridge_prefix(pid: i32) -> *const c_char;
     fn ax_bridge_copy_selected_text(pid: i32) -> *const c_char;
     /// Экранные границы каретки/выделения фокусного элемента `pid` или 0.
     fn ax_bridge_copy_caret_bounds(
@@ -402,6 +403,19 @@ unsafe fn ax_bridge_title(pid: i64) -> Option<String> {
     let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
     ax_bridge_free(p);
     (!s.is_empty()).then_some(s)
+}
+
+pub(crate) fn ax_prefix(pid: i64) -> Option<String> {
+    // Safety: the bridge owns a NUL-terminated copy until ax_bridge_free.
+    unsafe {
+        let p = ax_bridge_prefix(pid as i32);
+        if p.is_null() {
+            return None;
+        }
+        let text = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+        ax_bridge_free(p);
+        Some(text)
+    }
 }
 
 /// Выделенный текст фокусного элемента процесса `pid` (через AX).
