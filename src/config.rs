@@ -321,9 +321,9 @@ impl Default for Config {
             spell_suggest: true,
             spell_autocorrect: false,
             words: vec![],
-            fix_caps: false,
+            fix_caps: true,
             single_space: false,
-            clip_images: false,
+            clip_images: true,
             undo_key: Hotkey::parse("ctrl+option+z").unwrap(),
             history_key: Hotkey::parse("cmd+shift+v").unwrap(),
             spell_min_chars: 4,
@@ -664,6 +664,19 @@ mod tests {
         assert_eq!(cfg.clipboard_history_size, 50);
         // Журнал по умолчанию НЕ пишется.
         assert!(!cfg.write_log);
+    }
+
+    #[test]
+    fn settings_template_matches_defaults_and_preserves_overrides() {
+        let template = Config::parse(include_str!("../assets/config.txt"));
+        assert_eq!(
+            template.to_file_string(),
+            Config::default().to_file_string()
+        );
+        assert!(template.fix_caps && template.clip_images && !template.single_space);
+        let custom = Config::parse("fix_caps=false\nclip_images=false");
+        let saved = Config::parse(&custom.to_file_string());
+        assert!(!saved.fix_caps && !saved.clip_images);
     }
 
     #[test]

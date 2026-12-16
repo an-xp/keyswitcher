@@ -61,8 +61,8 @@ write_log = false
 
 # Персональные исключения и дополнительные исправления
 words =
-fix_caps = false
+fix_caps = true
 single_space = false
 undo_key = ctrl+option+z
 history_key = cmd+shift+v
-clip_images = false
+clip_images = true

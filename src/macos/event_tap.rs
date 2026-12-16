@@ -1823,7 +1823,7 @@ mod extras_tests {
         assert_eq!(d.undo_key, Hotkey::parse("f13").unwrap());
         assert_eq!(d.history_key, Hotkey::parse("ctrl+shift+v").unwrap());
         let defaults = Config::default();
-        assert!(!defaults.fix_caps && !defaults.single_space && !defaults.clip_images);
+        assert!(defaults.fix_caps && !defaults.single_space && defaults.clip_images);
         assert_eq!(defaults.history_key, Hotkey::parse("cmd+shift+v").unwrap());
         assert!(crate::config::shortcut("v").is_none());
     }
