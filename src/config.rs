@@ -283,6 +283,12 @@ pub struct Config {
     /// Спеллчек-подсказки: попап с вариантами исправления по завершении слова.
     pub spell_suggest: bool,
     pub spell_autocorrect: bool,
+    pub words: Vec<String>,
+    pub fix_caps: bool,
+    pub single_space: bool,
+    pub clip_images: bool,
+    pub undo_key: Hotkey,
+    pub history_key: Hotkey,
     /// Минимальная длина слова для спеллчек-подсказок.
     pub spell_min_chars: usize,
     /// Сколько вариантов исправления показывать (1..9).
@@ -314,6 +320,12 @@ impl Default for Config {
             suggest_hotkey: Hotkey::cmd_tap(),
             spell_suggest: true,
             spell_autocorrect: false,
+            words: vec![],
+            fix_caps: false,
+            single_space: false,
+            clip_images: false,
+            undo_key: Hotkey::parse("ctrl+option+z").unwrap(),
+            history_key: Hotkey::parse("cmd+shift+v").unwrap(),
             spell_min_chars: 4,
             spell_max_suggestions: 5,
             sound_switch: true,
@@ -414,7 +426,7 @@ impl Config {
              suggest_hotkey = {}\n\n\
              # Спеллчек-подсказки: после разделителя показывать попап с вариантами\n\
              # исправления, если слово похоже на опечатку (клик или цифры 1-9)\n\
-             spell_suggest = {}\nspell_autocorrect = {}\n\n\
+             spell_suggest = {}\nspell_autocorrect = {}\nwords = {}\nfix_caps = {}\nsingle_space = {}\nclip_images = {}\nundo_key = {}\nhistory_key = {}\n\n\
              # Минимальная длина слова для спеллчек-подсказок\n\
              spell_min_chars = {}\n\n\
              # Сколько вариантов исправления показывать (1..9)\n\
@@ -441,7 +453,7 @@ impl Config {
             self.convert_hotkey.to_display_string(),
             self.suggest_hotkey.to_display_string(),
             self.spell_suggest,
-            self.spell_autocorrect,
+            self.spell_autocorrect,self.words.join(", "),self.fix_caps,self.single_space,self.clip_images,self.undo_key.to_display_string(),self.history_key.to_display_string(),
             self.spell_min_chars,
             self.spell_max_suggestions,
             self.sound_switch,
@@ -522,6 +534,20 @@ impl Config {
                         cfg.spell_suggest = b;
                     }
                 }
+                "words" => cfg.words = parse_words(value),
+                "fix_caps" => cfg.fix_caps = parse_bool(value).unwrap_or(false),
+                "single_space" => cfg.single_space = parse_bool(value).unwrap_or(false),
+                "clip_images" => cfg.clip_images = parse_bool(value).unwrap_or(false),
+                "undo_key" => {
+                    if let Some(h) = shortcut(value) {
+                        cfg.undo_key = h
+                    }
+                }
+                "history_key" => {
+                    if let Some(h) = shortcut(value) {
+                        cfg.history_key = h
+                    }
+                }
                 "spell_autocorrect" => {
                     if let Some(b) = parse_bool(value) {
                         cfg.spell_autocorrect = b;
@@ -584,6 +610,26 @@ fn parse_bool(v: &str) -> Option<bool> {
             None
         }
     }
+}
+
+pub fn parse_words(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    raw.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .filter(|s| seen.insert(s.to_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+pub fn shortcut(raw: &str) -> Option<Hotkey> {
+    let h = Hotkey::parse(raw)?;
+    let k = h.key?;
+    if (crate::keymap::letter_name(k).is_some() || k == crate::keymap::codes::SPACE)
+        && !(h.mods.ctrl || h.mods.option || h.mods.cmd)
+    {
+        return None;
+    }
+    Some(h)
 }
 
 #[cfg(test)]
@@ -851,6 +897,7 @@ idle_pause_seconds = -5
             clipboard_history: false,
             clipboard_history_size: 20,
             write_log: true,
+            ..Config::default()
         };
         let reloaded = Config::parse(&original.to_file_string());
         assert_eq!(reloaded.auto_correct, original.auto_correct);

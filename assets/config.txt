@@ -58,3 +58,11 @@ clipboard_history_size = 50
 
 # Писать журнал в файл (применяется при старте программы)
 write_log = false
+
+# Персональные исключения и дополнительные исправления
+words =
+fix_caps = false
+single_space = false
+undo_key = ctrl+option+z
+history_key = cmd+shift+v
+clip_images = false

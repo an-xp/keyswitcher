@@ -32,6 +32,12 @@ use crate::{log_path, RUNNING};
 type Id = *mut Object;
 
 extern "C" {
+    fn ss_options(button: Id, auto_box: Id, undo: Id, history: Id, key: Id, images: Id) -> Id;
+    fn ss_sync(box_id: Id);
+    fn ss_popup(menu: Id);
+    fn ss_capture_image(limit: usize);
+    fn ss_clear_images();
+    fn ss_images_menu(menu: Id, controller: Id);
     fn ss_clipboard_row(item: Id);
 }
 
@@ -95,6 +101,12 @@ struct SettingsUi {
     /// Чекбокс «спеллчек-подсказки» (spell_suggest).
     spell_check: Id,
     correct_check: Id,
+    words: Id,
+    caps: Id,
+    spaces: Id,
+    images: Id,
+    undo: Id,
+    history: Id,
     /// Чекбокс «история буфера обмена» (clipboard_history).
     clip_check: Id,
     clip_limit: Id,
@@ -245,6 +257,9 @@ impl UiState {
         }
         if let Some(pipeline) = self.pipeline.as_mut() {
             pipeline.tick(&mut self.system, self.switcher.config());
+            if std::mem::take(&mut pipeline.show_history) {
+                unsafe { ss_popup(self.clip_submenu) };
+            }
         }
         self.poll_clipboard();
         self.refresh_ui();
@@ -278,9 +293,7 @@ impl UiState {
         if self.system.frontmost_pid() == Some(i64::from(std::process::id())) {
             return;
         }
-        let Some(text) = pasteboard::string() else {
-            return;
-        };
+
         // Копирования из приложений-исключений (менеджеры паролей) — мимо истории.
         let excluded = self
             .system
@@ -289,6 +302,12 @@ impl UiState {
         if excluded {
             return;
         }
+        let Some(text) = pasteboard::string() else {
+            if cfg.clip_images {
+                unsafe { ss_capture_image(cfg.clipboard_history_size) };
+            }
+            return;
+        };
         if self.clip.push_at(&text, now_secs()) {
             log::debug!("История буфера: записей={}", self.clip.len());
             self.clip.save(&self.clip_path);
@@ -311,7 +330,11 @@ impl UiState {
                 let _: () = msg_send![item, release];
                 return;
             }
-            if self.clip.is_empty() {
+            let images = self.switcher.config().clip_images;
+            if images {
+                ss_images_menu(menu, controller);
+            }
+            if self.clip.is_empty() && !images {
                 let item = menu_item("(пусто)", NIL, sel!(tick:), false);
                 let _: () = msg_send![menu, addItem: item];
                 let _: () = msg_send![item, release];
@@ -544,6 +567,14 @@ extern "C" fn on_paste_clipboard(this: &mut Object, _cmd: Sel, sender: Id) {
 }
 
 /// Отложенная вставка (Cmd+V) записи истории в активное приложение.
+extern "C" fn on_image_ready(this: &mut Object, _cmd: Sel, _sender: Id) {
+    let state = state_of(this as Id);
+    state.clip_count = pasteboard::change_count();
+    state.pending_paste = Some(String::new());
+    unsafe {
+        let _: () = msg_send![this as Id,performSelector:sel!(onPastePending:) withObject:NIL afterDelay:0.1];
+    }
+}
 extern "C" fn on_paste_pending(this: &mut Object, _cmd: Sel, _sender: Id) {
     let state = state_of(this as *mut Object);
     if state.pending_paste.take().is_some() {
@@ -554,6 +585,9 @@ extern "C" fn on_paste_pending(this: &mut Object, _cmd: Sel, _sender: Id) {
 /// Очищает историю копирований (память и файл).
 extern "C" fn on_clear_clipboard(this: &mut Object, _cmd: Sel, _sender: Id) {
     let state = state_of(this as *mut Object);
+    if state.switcher.config().clip_images {
+        unsafe { ss_clear_images() };
+    }
     state.clip.clear();
     state.clip.save(&state.clip_path);
     log::info!("История буфера обмена очищена");
@@ -662,7 +696,7 @@ fn build_settings(controller: Id) -> SettingsUi {
     unsafe {
         let window: Id = msg_send![class!(NSWindow), alloc];
         let window: Id = msg_send![window,
-            initWithContentRect: rect(0.0, 0.0, 514.0, 636.0)
+            initWithContentRect: rect(0.0, 0.0, 846.0, 636.0)
             styleMask: 3u64 backing: 2u64 defer: 0i8
         ];
         let _: () = msg_send![window, setTitle: nsstring("Smartswitcher — настройки")];
@@ -786,7 +820,39 @@ fn build_settings(controller: Id) -> SettingsUi {
         let advanced = button(18.0, 230.0, "Дополнительные настройки", sel!(onOpenConfig:));
         let _: () =
             msg_send![advanced, setToolTip: nsstring("Открыть config.txt в текстовом редакторе")];
-        let save = button(385.0, 110.0, "Сохранить", sel!(onSaveSettings:));
+        let line: Id = msg_send![class!(NSBox), alloc];
+        let line: Id = msg_send![line,initWithFrame:rect(513.,65.,1.,555.)];
+        let _: () = msg_send![line,setBoxType:2isize];
+        add(line);
+        let section = |y, t: &str| {
+            let l = label(534., y, 290., t);
+            let font: Id = msg_send![class!(NSFont),boldSystemFontOfSize:13.0f64];
+            let _: () = msg_send![l,setFont:font];
+        };
+        section(597., "Исправления");
+        let caps = checkbox(532., 570., 304., "Исправлять регистр «пРИВЕТ»");
+        let spaces = checkbox(532., 546., 304., "Убирать двойные пробелы");
+        let dict = button(
+            528.,
+            298.,
+            "Пользовательский словарь слов",
+            sel!(onOpenConfig:),
+        );
+        let _: () = msg_send![dict,setFrame:rect(528.,503.,298.,32.)];
+        label(534., 466., 296., "Отмена автоматического исправления");
+        let undo = field(534., 436., 286., "Отмена автозамены");
+        label(534., 407., 295., "Доступна при автоисправлении слов.");
+        section(354., "Буфер обмена");
+        label(534., 324., 290., "Открыть историю");
+        let history = field(534., 294., 286., "Сочетание для истории");
+        let images = checkbox(532., 256., 310., "Хранить изображения и скриншоты");
+        label(534., 230., 296., "Только из буфера обмена, до 200 МБ.");
+        label(534., 208., 296., "До 20 МБ на изображение.");
+        section(157., "Как задать сочетание");
+        label(534., 131., 300., "Введите, например, cmd+shift+v,");
+        label(534., 109., 300., "ctrl+option+z или F13.");
+        let words = ss_options(dict, correct_check, undo, clip_check, history, images);
+        let save = button(715.0, 110.0, "Сохранить", sel!(onSaveSettings:));
         let _: () = msg_send![save, setKeyEquivalent: nsstring("\r")];
         SettingsUi {
             window,
@@ -794,6 +860,12 @@ fn build_settings(controller: Id) -> SettingsUi {
             typing_check,
             spell_check,
             correct_check,
+            words,
+            caps,
+            spaces,
+            images,
+            undo,
+            history,
             retro_check,
             clip_check,
             log_check,
@@ -841,6 +913,21 @@ fn fill_settings(s: &SettingsUi, cfg: &Config) {
         let _: () = msg_send![s.correct_check, setState: cfg.spell_autocorrect as isize];
         let _: () = msg_send![s.spell_check, setState: cfg.spell_suggest as isize];
         let _: () = msg_send![s.clip_check, setState: cfg.clipboard_history as isize];
+        for (box_id, on) in [
+            (s.caps, cfg.fix_caps),
+            (s.spaces, cfg.single_space),
+            (s.images, cfg.clip_images),
+        ] {
+            let _: () = msg_send![box_id,setState:on as isize];
+        }
+        for (field, val) in [
+            (s.words, cfg.words.join(", ")),
+            (s.undo, cfg.undo_key.to_display_string()),
+            (s.history, cfg.history_key.to_display_string()),
+        ] {
+            let _: () = msg_send![field,setStringValue:nsstring(&val)];
+        }
+        ss_sync(s.correct_check);
         let _: () = msg_send![s.log_check, setState: cfg.write_log as isize];
         let _: () = msg_send![s.sound_switch_check, setState: cfg.sound_switch as isize];
         let _: () = msg_send![s.sound_suggest_check, setState: cfg.sound_suggest as isize];
@@ -917,7 +1004,32 @@ fn read_settings(s: &SettingsUi, base: &Config) -> Result<Config, &'static str> 
         let limit = nsstring_to_string(raw).unwrap_or_default();
         let clipboard_history_size =
             validate_settings(convert_hotkey, base.suggest_hotkey, &limit)?;
+        let val = |f: Id| {
+            let v: Id = msg_send![f, stringValue];
+            nsstring_to_string(v).unwrap_or_default()
+        };
+        let checked = |b: Id| {
+            let v: isize = msg_send![b, state];
+            v == 1
+        };
+        let undo_key =
+            crate::config::shortcut(&val(s.undo)).ok_or("Проверьте сочетание отмены.")?;
+        let history_key =
+            crate::config::shortcut(&val(s.history)).ok_or("Проверьте сочетание истории.")?;
+        if undo_key == history_key
+            || [undo_key, history_key]
+                .iter()
+                .any(|k| *k == convert_hotkey || *k == base.suggest_hotkey)
+        {
+            return Err("Выберите разные сочетания клавиш.");
+        }
         Ok(Config {
+            words: crate::config::parse_words(&val(s.words)),
+            fix_caps: checked(s.caps),
+            single_space: checked(s.spaces),
+            clip_images: checked(s.images),
+            undo_key,
+            history_key,
             convert_hotkey,
             clipboard_history_size,
             auto_correct: on == 1,
@@ -1018,6 +1130,10 @@ fn controller_class() -> &'static Class {
         decl.add_method(
             sel!(onClearClipboard:),
             on_clear_clipboard as extern "C" fn(&mut Object, Sel, Id),
+        );
+        decl.add_method(
+            sel!(onImageReady:),
+            on_image_ready as extern "C" fn(&mut Object, Sel, Id),
         );
         decl.add_method(
             sel!(onPastePending:),

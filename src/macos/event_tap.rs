@@ -150,6 +150,12 @@ pub struct TypingPipeline {
     /// запрещены (синхронный обмен с таймаутом 0.25 c тормозит печать).
     current_app: Option<(String, String)>,
     autocorrect: bool,
+    pub(crate) show_history: bool,
+    extras: Config,
+    last_space: bool,
+    can_filter: bool,
+    undo: Option<(i64, String, String)>,
+    undo_pending: bool,
     pending_word: Option<(CommittedWord, Layout, i64)>,
     /// CGEventSource для наших пост-событий (CombinedSessionState).
     posting_source: ffi::CGEventSourceRef,
@@ -220,6 +226,12 @@ impl TypingPipeline {
             panel_app: None,
             current_app: None,
             autocorrect: config.spell_autocorrect,
+            show_history: false,
+            extras: config.clone(),
+            last_space: false,
+            can_filter: false,
+            undo: None,
+            undo_pending: false,
             pending_word: None,
             posting_source,
             tap_port: core::ptr::null_mut(),
@@ -292,6 +304,7 @@ impl TypingPipeline {
         if tap_port.is_null() {
             return false;
         }
+        self.can_filter = !listen_only;
         self.tap_port = tap_port;
         let tap_source =
             unsafe { ffi::CFMachPortCreateRunLoopSource(core::ptr::null_mut(), tap_port, 0) };
@@ -332,6 +345,22 @@ impl TypingPipeline {
         self.suggest_hotkey = config.suggest_hotkey;
         self.spell = spell_cfg(config);
         self.autocorrect = config.spell_autocorrect;
+        if !self.autocorrect {
+            self.undo = None;
+        }
+        if self.extras.words != config.words || self.predictor.personal.len() != config.words.len()
+        {
+            self.predictor.personal = config.words.iter().map(|w| w.to_lowercase()).collect();
+        }
+        if self.extras.words != config.words
+            || self.extras.history_key != config.history_key
+            || self.extras.undo_key != config.undo_key
+            || self.extras.single_space != config.single_space
+            || self.extras.fix_caps != config.fix_caps
+            || self.extras.clipboard_history != config.clipboard_history
+        {
+            self.extras.clone_from(config);
+        }
         self.sound_switch = config.sound_switch;
         self.sound_suggest = config.sound_suggest;
         // Хоткей работает независимо от typing_detect, поэтому слова
@@ -349,6 +378,8 @@ impl TypingPipeline {
             active = Some((win.app_id, win.app_name));
         }
         if self.current_app != active {
+            self.undo = None;
+            self.last_space = false;
             self.previous_conversion = None;
             self.cancel_pending_input();
             self.predictor.forget_last();
@@ -388,7 +419,6 @@ impl TypingPipeline {
         if state_id != i64::from(ffi::KCG_EVENT_SOURCE_STATE_HID) {
             return event;
         }
-        self.cancel_pending_input();
         // Любая клавиша отменяет одиночное нажатие модификатора.
         self.mod_tap_armed = None;
         self.flags = unsafe { ffi::CGEventGetFlags(event) };
@@ -398,6 +428,31 @@ impl TypingPipeline {
             return event;
         };
 
+        let space = !self.excluded
+            && self.can_filter
+            && keycode == codes::SPACE
+            && mods_match(HotkeyMods::default(), self.flags);
+        if self.extras.single_space && self.last_space && space {
+            return core::ptr::null_mut();
+        }
+        self.last_space = space;
+        self.cancel_pending_input();
+        let hit = |h: Hotkey| h.key == Some(keycode) && mods_match(h.mods, self.flags);
+        let active = !self.excluded && self.can_filter;
+        if active && self.autocorrect && self.undo.is_some() && hit(self.extras.undo_key) {
+            self.hide_suggest_panel();
+            if self.clip.is_none() && self.arm_convert_timer(CONVERT_DELAY, 0.) {
+                self.undo_pending = true;
+            }
+            return core::ptr::null_mut();
+        }
+        self.undo = None;
+        if active && self.extras.clipboard_history && hit(self.extras.history_key) {
+            self.predictor.forget_last();
+            self.hide_suggest_panel();
+            self.show_history = true;
+            return core::ptr::null_mut();
+        }
         let convert = !self.excluded && self.hotkey_matches(keycode);
         if !convert {
             self.previous_conversion = None;
@@ -504,7 +559,7 @@ impl TypingPipeline {
         {
             self.apply_switch(current_layout, layout, &replacement, typed);
         } else if let Some(word) = committed {
-            if (self.spell.enabled || self.autocorrect)
+            if (self.spell.enabled || self.autocorrect || self.extras.fix_caps)
                 && word.sep == Some(' ')
                 && !word.auto_switched
                 && self.clip.is_none()
@@ -535,6 +590,28 @@ impl TypingPipeline {
         let Some(typed_view) = typed_view else {
             return;
         };
+        if self.predictor.personal.contains(&typed_view.to_lowercase()) {
+            return;
+        }
+        if self.extras.fix_caps {
+            if let Some(fixed) = caps_fix(typed_view) {
+                let expected = format!("{typed_view} ");
+                if crate::macos::system::ax_prefix(pid)
+                    .is_some_and(|p| verified_suffix(&p, &expected))
+                    && self.system.frontmost_pid() == Some(pid)
+                {
+                    unsafe {
+                        self.post_backspaces(expected.chars().count());
+                        self.post_unicode(&format!("{fixed} "));
+                    }
+                    self.predictor.forget_last();
+                    return;
+                }
+            }
+        }
+        if !self.autocorrect && !self.spell.enabled {
+            return;
+        }
         let mut suggestions = spelling_candidates(
             self.predictor.langs(),
             typed_view,
@@ -572,6 +649,7 @@ impl TypingPipeline {
             })
             .collect();
         if auto {
+            self.undo = Some((pid, expected, self.pending_fixes[0].text.clone()));
             self.apply_suggest_fix(0);
             return;
         }
@@ -709,6 +787,7 @@ impl TypingPipeline {
 
     /// Останавливает и освобождает таймер конвертации.
     fn cancel_pending_input(&mut self) {
+        self.undo_pending = false;
         self.pending_word = None;
         // Не прерываем восстановление буфера после уже выполненной вставки.
         if !self.convert_timer.is_null()
@@ -732,6 +811,24 @@ impl TypingPipeline {
 
     /// Срабатывание таймера конвертации (main run loop, вне колбэка тапа).
     fn on_convert_timer(&mut self) {
+        if std::mem::take(&mut self.undo_pending) {
+            if let Some((pid, original, fixed)) = self.undo.take() {
+                if self.autocorrect
+                    && !self.excluded
+                    && self.system.frontmost_pid() == Some(pid)
+                    && crate::macos::system::ax_prefix(pid)
+                        .is_some_and(|p| verified_suffix(&p, &fixed))
+                    && self.system.frontmost_pid() == Some(pid)
+                {
+                    unsafe {
+                        self.post_backspaces(fixed.chars().count());
+                        self.post_unicode(&original);
+                    }
+                    self.predictor.forget_last();
+                }
+            }
+            return;
+        }
         if let Some((word, layout, pid)) = self.pending_word.take() {
             if !self.excluded && self.system.frontmost_pid() == Some(pid) {
                 self.maybe_suggest(&word, layout, pid);
@@ -1378,6 +1475,8 @@ extern "C" fn tap_callback(
             core::ptr::null_mut()
         }
         LEFT_MOUSE_DOWN => {
+            pipeline.undo = None;
+            pipeline.last_space = false;
             if pipeline.panel_visible && !pipeline.suggest_panel.contains_mouse() {
                 pipeline.hide_suggest_panel();
             }
@@ -1688,5 +1787,44 @@ mod autocorrect_tests {
         assert!(!verified_suffix("зарабоатет ", "рабоатет "));
         assert!(!verified_suffix("рабоатет а", "рабоатет "));
         assert!(!verified_suffix("рабоатет", "рабоатет "));
+    }
+}
+
+fn caps_fix(word: &str) -> Option<String> {
+    let mut chars = word.chars();
+    let first = chars.next()?;
+    if !first.is_lowercase() || word.chars().count() < 3 || !chars.clone().all(char::is_uppercase) {
+        return None;
+    }
+    Some(
+        first
+            .to_uppercase()
+            .chain(chars.flat_map(char::to_lowercase))
+            .collect(),
+    )
+}
+#[cfg(test)]
+mod extras_tests {
+    use super::*;
+    #[test]
+    fn caps_mistakes() {
+        assert_eq!(caps_fix("пРИВЕТ").as_deref(), Some("Привет"));
+        assert_eq!(caps_fix("hELLO").as_deref(), Some("Hello"));
+        for w in ["ERP", "iPhone", "Привет", "слово"] {
+            assert_eq!(caps_fix(w), None);
+        }
+    }
+    #[test]
+    fn options_round_trip() {
+        let c=Config::parse("words = ERP, erp, Кодекс\nfix_caps=true\nsingle_space=true\nclip_images=true\nundo_key=f13\nhistory_key=ctrl+shift+v");
+        let d = Config::parse(&c.to_file_string());
+        assert_eq!(d.words, ["ERP", "Кодекс"]);
+        assert!(d.fix_caps && d.single_space && d.clip_images);
+        assert_eq!(d.undo_key, Hotkey::parse("f13").unwrap());
+        assert_eq!(d.history_key, Hotkey::parse("ctrl+shift+v").unwrap());
+        let defaults = Config::default();
+        assert!(!defaults.fix_caps && !defaults.single_space && !defaults.clip_images);
+        assert_eq!(defaults.history_key, Hotkey::parse("cmd+shift+v").unwrap());
+        assert!(crate::config::shortcut("v").is_none());
     }
 }

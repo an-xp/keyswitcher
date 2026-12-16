@@ -224,6 +224,7 @@ pub struct CommittedWord {
 
 /// Стейт-машина текущего слова.
 pub struct Predictor {
+    pub personal: Vec<String>,
     langs: Arc<LangPair>,
     cfg: PredictorConfig,
     /// Символы текущего (незавершённого) слова.
@@ -255,6 +256,7 @@ impl Predictor {
         Self {
             langs,
             cfg,
+            personal: vec![],
             buffer: Vec::new(),
             last_word: None,
             last_after: None,
@@ -408,6 +410,14 @@ impl Predictor {
             en,
             ru,
         });
+        if !self.personal.is_empty()
+            && self.view(current_layout).is_some_and(|s| {
+                let lower = s.to_lowercase();
+                self.personal.iter().any(|w| w.starts_with(&lower))
+            })
+        {
+            return Decision::None;
+        }
         self.decide(current_layout)
     }
 
@@ -535,6 +545,13 @@ impl Predictor {
     /// с сохранением регистра плюс сам разделитель.
     fn short_word_fix(&self, word: &[KeyPress], sep: Option<char>) -> Option<Decision> {
         let sep = sep?;
+        if self
+            .typed_layout
+            .and_then(|l| view_of(word, l))
+            .is_some_and(|w| self.personal.contains(&w.to_lowercase()))
+        {
+            return None;
+        }
         if !self.cfg.enabled
             || self.switched
             || word.len() > short_words::MAX_LEN
@@ -1607,6 +1624,19 @@ mod tests {
 
     /// Сценарий из спецификации на РЕАЛЬНЫХ встроенных словарях
     /// (assets/lang/*.tsv, без сети и macOS): «dftnktq» -> RU.
+    #[test]
+    fn personal_dictionary_protects_prefixes() {
+        let mut p = Predictor::new(LangPair::load_embedded(), PredictorConfig::default());
+        p.personal.push("dftnktq".into());
+        let keys = type_word(
+            &mut p,
+            "dftnktq",
+            Layout::En,
+            &mut Instant::now(),
+            Duration::from_millis(50),
+        );
+        assert!(keys.iter().all(|d| matches!(d, Decision::None)));
+    }
     #[test]
     fn real_dicts_dftnktq_switches_to_ru() {
         let mut p = Predictor::new(LangPair::load_embedded(), PredictorConfig::default());
