@@ -122,7 +122,7 @@ pub struct TypingPipeline {
     keymap: RuntimeKeymap,
     /// Конвертер текста EN↔RU (для выделенного текста).
     converter: LayoutConverter,
-    previous_conversion: Option<String>,
+    previous_conversion: Option<(String, String, Layout)>,
     system: MacSystem,
     /// Проекция конфигурации, обновляется из tick().
     typing_detect: bool,
@@ -519,17 +519,10 @@ impl TypingPipeline {
         event
     }
 
-    /// Сначала границы слова, затем каретка. Следующее слово снова пробует AX.
-    fn caret_anchor(&mut self, back: usize) -> Option<(f64, f64)> {
+    fn caret_anchor(&mut self, back: usize) -> Option<(f64, f64, f64)> {
         let pid = self.system.frontmost_pid()?;
-        let (x, y, _, h) = ax_caret_bounds(pid, back).or_else(|| {
-            if back > 0 {
-                ax_caret_bounds(pid, 0)
-            } else {
-                None
-            }
-        })?;
-        Some((x, y + h))
+        let (x, y, _, h) = ax_caret_bounds(pid, back)?;
+        Some((x, y, h))
     }
 
     fn maybe_suggest(&mut self, word: &CommittedWord, current: Layout, pid: i64) {
@@ -600,13 +593,8 @@ impl TypingPipeline {
             sound::play_suggest();
         }
         log::info!(
-            "Режим печати: попап подсказок (вариантов: {}, привязка: {})",
-            labels.len(),
-            if anchor.is_some() {
-                "каретка"
-            } else {
-                "мышь"
-            }
+            "Режим печати: попап подсказок (вариантов: {})",
+            labels.len()
         );
     }
 
@@ -1046,13 +1034,8 @@ impl TypingPipeline {
         self.panel_shown_at = Some(Instant::now());
         self.panel_app = self.current_app.clone();
         log::info!(
-            "хоткей: варианты замены слова (вариантов: {}, привязка: {})",
-            labels.len(),
-            if anchor.is_some() {
-                "каретка"
-            } else {
-                "мышь"
-            }
+            "хоткей: варианты замены слова (вариантов: {})",
+            labels.len()
         );
         true
     }
@@ -1069,9 +1052,10 @@ impl TypingPipeline {
         let previous = self.previous_conversion.take();
         if let Some(prefix) = crate::macos::system::ax_prefix(pid) {
             self.predictor.forget_last();
-            let Some((count, text, target)) = self
-                .converter
-                .repeat_or_convert(&prefix, previous.as_deref())
+            let current = self.current_layout();
+            let Some((count, text, target)) =
+                self.converter
+                    .toggle_at_caret(&prefix, current, previous.as_ref())
             else {
                 return;
             };
@@ -1087,7 +1071,11 @@ impl TypingPipeline {
                     self.post_unicode(&text);
                 }
             }
-            self.previous_conversion = Some(text);
+            let original = prefix
+                .chars()
+                .skip(prefix.chars().count().saturating_sub(count))
+                .collect();
+            self.previous_conversion = Some((original, text, target));
             self.last_layout = Some(target);
             return;
         }

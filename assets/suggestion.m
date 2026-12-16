@@ -32,16 +32,57 @@
 }
 @end
 
+// Keep the window itself transparent. Only the backdrop is translucent;
+// buttons and labels stay at full contrast above it.
+@interface SSBackdrop : NSVisualEffectView
+@end
+@implementation SSBackdrop
+- (BOOL)isOpaque { return NO; }
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (void)setFrameSize:(NSSize)size {
+    [super setFrameSize:size];
+    if (size.width < 1 || size.height < 1) return;
+    self.maskImage = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [NSColor.blackColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:11 yRadius:11] fill];
+        return YES;
+    }];
+}
+@end
+
 void ss_style_panel(NSPanel *panel) {
+    panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
-    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:panel.contentView.bounds];
+    NSView *root = [[NSView alloc] initWithFrame:panel.contentView.bounds];
+    root.wantsLayer = YES;
+    root.layer.backgroundColor = NSColor.clearColor.CGColor;
+    root.layer.cornerRadius = 11;
+    root.layer.masksToBounds = YES;
+    panel.contentView = root;
+    SSBackdrop *glass = [[SSBackdrop alloc] initWithFrame:NSZeroRect];
     glass.material = NSVisualEffectMaterialMenu;
     glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     glass.state = NSVisualEffectStateActive;
-    glass.wantsLayer = YES;
-    glass.layer.cornerRadius = 11;
-    glass.layer.masksToBounds = YES;
-    panel.contentView = glass;
+    glass.alphaValue = 1.0;
+    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [glass setFrameSize:root.bounds.size];
+    [root addSubview:glass];
+}
+
+// AX uses top-down coordinates relative to the primary screen. AppKit's
+// visibleFrame excludes the Dock and menu bar on the actual target screen.
+bool ss_visible_area(double x, double y, double *flip, NSRect *area) {
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    *flip = NSMaxY(screens.firstObject.frame);
+    NSPoint pt = NSMakePoint(x, *flip-y);
+    for (NSScreen *screen in screens) {
+        if (!NSPointInRect(pt, screen.frame)) continue;
+        NSRect r = screen.visibleFrame;
+        r.origin.y = *flip - NSMaxY(r);
+        *area = r;
+        return YES;
+    }
+    return NO;
 }
 double ss_label_width(NSString *label) {
     return ceil([label sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width) + 18;

@@ -26,6 +26,7 @@ type Id = *mut Object;
 const NIL: Id = std::ptr::null_mut();
 
 extern "C" {
+    fn ss_visible_area(x: f64, y: f64, flip: *mut f64, area: *mut NsRect) -> bool;
     fn ss_style_panel(panel: Id);
     fn ss_label_width(label: Id) -> f64;
     fn ss_inside_panel(panel: Id) -> bool;
@@ -115,10 +116,11 @@ impl SuggestPanel {
         }
     }
 
-    /// Показывает панель в точке привязки `caret` `(x, y)` — левый нижний
-    /// угол каретки (координаты CG/AX). `None` — у указателя мыши
-    /// (правее-ниже курсора), как раньше. Только main-поток.
-    pub(crate) fn show(&mut self, labels: &[String], caret: Option<(f64, f64)>) -> bool {
+    /// Координаты начала строки и её высота в системе AX.
+    pub(crate) fn show(&mut self, labels: &[String], caret: Option<(f64, f64, f64)>) -> bool {
+        let Some((x, y, h)) = caret else {
+            return false;
+        };
         // Safety: работа с AppKit на main-потоке. Пул — как в new():
         // autoreleased NSString/шрифты не должны течь в headless-режиме.
         let _pool = AutoReleasePool::new();
@@ -130,52 +132,15 @@ impl SuggestPanel {
                 + 2.0 * PAD;
             let height = ROW_H * labels.len().clamp(1, 9) as f64 + 2.0 * PAD;
 
-            // Точка привязки в «экранных» координатах CG/AX (origin — левый
-            // верхний угол главного монитора): каретка, а без неё — мышь.
-            let (mx, my) = match caret {
-                Some(p) => p,
-                None => {
-                    let Some(p) = crate::macos::system::ax_mouse_location() else {
-                        log::warn!("попап: позиция каретки и мыши недоступна");
-                        return false;
-                    };
-                    p
-                }
-            };
-
-            // Геометрия в координатах AX/CG: flip_h — высота ГЛАВНОГО
-            // дисплея (перевод в AppKit всегда по нему, на каком бы
-            // дисплее ни была точка), bounds — дисплея с курсором.
-            // Фолбек при недоступности списка дисплеев — не показываем.
-            let Some((flip_h, dx, dy, dw, dh)) = crate::macos::system::ax_display_geometry(mx, my)
-            else {
-                log::warn!("попап: геометрия дисплеев недоступна");
+            let mut flip = 0.;
+            let mut area = rect(0., 0., 0., 0.);
+            if !ss_visible_area(x, y + h / 2., &mut flip, &mut area) {
+                return false;
+            }
+            let Some(frame) = position(area, flip, (x, y, h), width, height) else {
                 return false;
             };
-
-            // Под точкой привязки (чуть ниже); если не влезает — над ней;
-            // в любом случае не выходим за пределы дисплея с точкой.
-            let mut top_quartz = my + GAP;
-            if top_quartz + height > dy + dh - EDGE {
-                top_quartz = my - GAP - height;
-            }
-            top_quartz = top_quartz.clamp(dy, (dy + dh - height).max(dy));
-            let width = width.min(dw);
-            let x = mx.clamp(dx, (dx + dw - width).max(dx));
-            // AX/CG считает y вниз от верхнего края — AppKit вверх от нижнего.
-            let top_appkit = flip_h - top_quartz;
-            let frame = rect(x, top_appkit - height, width, height);
-            let anchor_src = if caret.is_some() {
-                "каретка"
-            } else {
-                "мышь"
-            };
-            log::debug!(
-                "попап: привязка={anchor_src} ({mx:.0},{my:.0}) flip_h={flip_h:.0} \
-                 дисплей=({dx:.0},{dy:.0} {dw:.0}x{dh:.0}) кадр=({:.0},{:.0}) размер={height:.0}",
-                frame.x,
-                frame.y
-            );
+            let width = frame.w;
             let _: () = msg_send![self.panel, setFrame: frame display: 0i8];
             self.rebuild_rows(labels, width);
             let _: () = msg_send![self.panel, orderFrontRegardless];
@@ -284,4 +249,57 @@ fn picker_class() -> &'static Class {
         decl.register() as *const Class as usize
     });
     unsafe { &*(*addr as *const Class) }
+}
+
+fn position(
+    area: NsRect,
+    flip: f64,
+    (x, y, h): (f64, f64, f64),
+    width: f64,
+    height: f64,
+) -> Option<NsRect> {
+    if area.w <= EDGE * 2. || area.h < height + EDGE * 2. {
+        return None;
+    }
+    let width = width.min(area.w - EDGE * 2.);
+    let x = x.clamp(area.x + EDGE, area.x + area.w - EDGE - width);
+    let below = y + h + GAP;
+    let above = y - GAP - height;
+    let top = if below + height <= area.y + area.h - EDGE {
+        below
+    } else if above >= area.y + EDGE {
+        above
+    } else {
+        return None;
+    };
+    Some(rect(x, flip - top - height, width, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bottom_edge_uses_top_of_word() {
+        let frame = position(
+            rect(0., 24., 934., 460.),
+            500.,
+            (194., 417., 24.),
+            120.,
+            86.,
+        )
+        .unwrap();
+        assert_eq!((frame.x, 500. - frame.y), (194., 413.));
+    }
+    #[test]
+    fn below_word_on_left_screen() {
+        let frame = position(
+            rect(-1280., 0., 1280., 800.),
+            900.,
+            (-30., 100., 20.),
+            120.,
+            86.,
+        )
+        .unwrap();
+        assert_eq!((frame.x, 900. - frame.y - frame.h), (-124., 124.));
+    }
 }

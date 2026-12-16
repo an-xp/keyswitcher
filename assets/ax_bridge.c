@@ -167,131 +167,74 @@ int ax_bridge_copy_caret_bounds(
         return 0;
     }
 
-    /* Диапазон каретки/выделения (AXValue типа Range). */
-    AXValueRef rangeValue = NULL;
-    err = AXUIElementCopyAttributeValue(
-        element, kAXSelectedTextRangeAttribute, (CFTypeRef *)&rangeValue);
-    if (err != kAXErrorSuccess || rangeValue == NULL ||
-        CFGetTypeID(rangeValue) != AXValueGetTypeID()) {
-        CFRelease(element);
-        return 0;
-    }
-    CFRange range = {0, 0};
-    Boolean ok = AXValueGetValue(rangeValue, kAXValueCFRangeType, &range);
-    if (!ok || range.location < 0 || range.length < 0) {
-        CFRelease(rangeValue);
-        CFRelease(element);
-        return 0;
-    }
-
-    /* Prefer the actual word; some editors only expose a caret. */
-    if (back > 0 && range.length == 0 && range.location >= back) {
-        CFRange word = CFRangeMake(range.location - back, back - 1);
-        AXValueRef wordRange = AXValueCreate(kAXValueCFRangeType, &word);
-        if (wordRange) {
-            CFRelease(rangeValue);
-            rangeValue = wordRange;
-        }
-    }
-
-    /* Экранные границы диапазона (AXValue типа CGRect). */
-    AXValueRef boundsValue = NULL;
-    err = AXUIElementCopyParameterizedAttributeValue(
-        element, kAXBoundsForRangeParameterizedAttribute,
-        (CFTypeRef)rangeValue, (CFTypeRef *)&boundsValue);
-    CFRelease(rangeValue);
-    CFRelease(element);
-    if (err != kAXErrorSuccess || boundsValue == NULL) {
-        return 0;
-    }
-
+    CFTypeRef selection = NULL, marker = NULL, pos = NULL, size = NULL;
+    CFRange range = {0,0};
     CGRect rect = CGRectZero;
-    ok = AXValueGetValue(boundsValue, kAXValueCGRectType, &rect);
-    CFRelease(boundsValue);
-    /* У каретки ширина нулевая — проверяем только высоту и конечность. */
-    if (!ok || !isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
-        !isfinite(rect.size.width) || !isfinite(rect.size.height) ||
-        rect.size.height <= 0.0 || rect.size.width < 0.0) {
-        return 0;
-    }
-    *out_x = (double)rect.origin.x;
-    *out_y = (double)rect.origin.y;
-    *out_w = (double)rect.size.width;
-    *out_h = (double)rect.size.height;
-    return 1;
-}
+    int result = 0;
+    AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute, &selection);
+    bool hasRange = selection && CFGetTypeID(selection) == AXValueGetTypeID() &&
+        AXValueGetValue(selection, kAXValueCFRangeType, &range) &&
+        range.location >= 0 && range.length >= 0;
 
-/*
- * Текущая позиция указателя мыши в экранных координатах CG/AX
- * (origin — левый верхний угол главного дисплея, y растёт вниз).
- * Возвращает 1 и заполняет x/y, либо 0.
- */
-int ax_bridge_mouse_location(double *out_x, double *out_y) {
-    if (out_x == NULL || out_y == NULL) {
-        return 0;
-    }
-    CGEventRef event = CGEventCreate(NULL);
-    if (event == NULL) {
-        return 0;
-    }
-    CGPoint p = CGEventGetLocation(event);
-    CFRelease(event);
-    *out_x = (double)p.x;
-    *out_y = (double)p.y;
-    return 1;
-}
-
-/*
- * Геометрия дисплеев в тех же «экранных» координатах AX/CG (origin — левый
- * верхний угол ГЛАВНОГО дисплея, y растёт вниз; единицы — поинты).
- * Находит дисплей, содержащий точку (px, py), и возвращает:
- *   *out_flip_h — высота главного (primary) дисплея: по ней переводится y
- *                 из AX (от верха) в AppKit (от низа) — для любой точки;
- *   *out_dx..*out_dh — bounds найденного дисплея (кламп панели).
- * 1 — успех, 0 — список дисплеев недоступен.
- */
-#define MAX_DISPLAYS 16
-int ax_bridge_display_geometry(
-    double px, double py,
-    double *out_flip_h,
-    double *out_dx, double *out_dy, double *out_dw, double *out_dh) {
-    if (out_flip_h == NULL || out_dx == NULL || out_dy == NULL ||
-        out_dw == NULL || out_dh == NULL) {
-        return 0;
-    }
-    CGDirectDisplayID ids[MAX_DISPLAYS];
-    uint32_t count = 0;
-    if (CGGetActiveDisplayList(MAX_DISPLAYS, ids, &count) != kCGErrorSuccess ||
-        count == 0) {
-        return 0;
-    }
-
-    /* Главный дисплей — origin глобальных координат (0,0). */
-    CGRect primary = CGDisplayBounds(CGMainDisplayID());
-    *out_flip_h = (double)CGRectGetHeight(primary);
-
-    /* Дисплей, содержащий точку; иначе — ближайший по центрам. */
-    CGRect best = primary;
-    double best_dist = -1.0;
-    for (uint32_t i = 0; i < count; i++) {
-        CGRect b = CGDisplayBounds(ids[i]);
-        if (px >= CGRectGetMinX(b) && px <= CGRectGetMaxX(b) &&
-            py >= CGRectGetMinY(b) && py <= CGRectGetMaxY(b)) {
-            best = b;
-            break;
+    // Word, caret, preceding character, then Chromium/WebKit text markers.
+    for (int pass = 0; pass < 4; ++pass) {
+        CFTypeRef arg = NULL, bounds = NULL;
+        CFStringRef attribute = kAXBoundsForRangeParameterizedAttribute;
+        if (pass == 3) {
+            AXUIElementCopyAttributeValue(element, CFSTR("AXSelectedTextMarkerRange"), &marker);
+            if (!marker) break;
+            arg = CFRetain(marker);
+            attribute = CFSTR("AXBoundsForTextMarkerRange");
+        } else {
+            if (!hasRange) continue;
+            CFRange r = range;
+            if (pass == 0) {
+                if (back <= 1 || range.length || range.location < back) continue;
+                r = CFRangeMake(range.location-back, back-1);
+            } else if (pass == 2) {
+                if (range.location == 0 || range.length) continue;
+                r = CFRangeMake(range.location-1, 1);
+            }
+            arg = AXValueCreate(kAXValueCFRangeType, &r);
         }
-        double cx = CGRectGetMidX(b) - px;
-        double cy = CGRectGetMidY(b) - py;
-        double dist = cx * cx + cy * cy;
-        if (best_dist < 0.0 || dist < best_dist) {
-            best = b;
-            best_dist = dist;
-        }
+        if (!arg) continue;
+        AXUIElementCopyParameterizedAttributeValue(element, attribute, arg, &bounds);
+        CFRelease(arg);
+        if (!bounds) continue;
+        bool valid = CFGetTypeID(bounds)==AXValueGetTypeID() &&
+            AXValueGetValue(bounds, kAXValueCGRectType, &rect);
+        CFRelease(bounds);
+        if (!valid || !isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
+            !isfinite(rect.size.width) || rect.size.width < 0 ||
+            !(rect.size.height > 0 && rect.size.height <= 120)) continue;
+        if (pass == 0 && (rect.size.width == 0 || rect.size.width > back*rect.size.height*2)) continue;
+        if (pass == 1 && !range.length && rect.size.width > rect.size.height) continue;
+        if (pass == 2) rect.origin.x += rect.size.width;
+        result = 1;
+        break;
     }
-    *out_dx = (double)CGRectGetMinX(best);
-    *out_dy = (double)CGRectGetMinY(best);
-    *out_dw = (double)CGRectGetWidth(best);
-    *out_dh = (double)CGRectGetHeight(best);
+    // A compact text field is a more useful fallback than the mouse pointer.
+    if (!result) {
+        AXUIElementCopyAttributeValue(element, kAXPositionAttribute, &pos);
+        AXUIElementCopyAttributeValue(element, kAXSizeAttribute, &size);
+        if (pos && size && CFGetTypeID(pos)==AXValueGetTypeID() &&
+            CFGetTypeID(size)==AXValueGetTypeID() &&
+            AXValueGetValue(pos,kAXValueCGPointType,&rect.origin) &&
+            AXValueGetValue(size,kAXValueCGSizeType,&rect.size) &&
+            isfinite(rect.origin.x) && isfinite(rect.origin.y) &&
+            rect.size.width > 0 && rect.size.height > 0 && rect.size.height <= 320)
+            result = 1;
+    }
+    if (selection) CFRelease(selection);
+    if (marker) CFRelease(marker);
+    if (pos) CFRelease(pos);
+    if (size) CFRelease(size);
+    CFRelease(element);
+    if (!result) return 0;
+    *out_x = rect.origin.x;
+    *out_y = rect.origin.y;
+    *out_w = rect.size.width;
+    *out_h = rect.size.height;
     return 1;
 }
 

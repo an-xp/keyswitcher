@@ -39,17 +39,32 @@ impl LayoutConverter {
         Self { en_to_ru, ru_to_en }
     }
 
-    /// Повторный Option восстанавливает границы предыдущей замены только
-    /// при совпадении текста у курсора. Запятая в hf,jnftn — это буква «б».
-    pub fn repeat_or_convert(
+    /// У символов нет алфавита. Для первого нажатия важна раскладка,
+    /// для повторного — точная пара символов предыдущей замены.
+    pub fn toggle_at_caret(
         &self,
         prefix: &str,
-        previous: Option<&str>,
+        current: Layout,
+        previous: Option<&(String, String, Layout)>,
     ) -> Option<(usize, String, Layout)> {
-        if let Some(text) = previous.filter(|s| prefix.ends_with(s)) {
-            if let Some((replacement, target)) = self.convert(text) {
-                return Some((text.chars().count(), replacement, target));
+        if let Some((original, inserted, target)) = previous {
+            if !inserted.is_empty() && prefix.ends_with(inserted) {
+                let reverse = match target {
+                    Layout::Ru => Layout::En,
+                    Layout::En => Layout::Ru,
+                    Layout::Other => return None,
+                };
+                return Some((inserted.chars().count(), original.clone(), reverse));
             }
+        }
+        let last = prefix.chars().next_back()?;
+        if !last.is_alphabetic() && !last.is_whitespace() {
+            let (map, target) = match current {
+                Layout::Ru => (&self.ru_to_en, Layout::En),
+                Layout::En => (&self.en_to_ru, Layout::Ru),
+                Layout::Other => return None,
+            };
+            return map.get(&last).map(|ch| (1, ch.to_string(), target));
         }
         self.at_caret(prefix)
     }
@@ -57,14 +72,6 @@ impl LayoutConverter {
     /// Берём только слово слева от каретки. Раскладка определяется по тексту.
     pub fn at_caret(&self, prefix: &str) -> Option<(usize, String, Layout)> {
         let end = prefix.trim_end_matches(' ');
-        let last = end.chars().next_back()?;
-        if !last.is_alphabetic() && end == prefix {
-            for (map, target) in [(&self.en_to_ru, Layout::Ru), (&self.ru_to_en, Layout::En)] {
-                if let Some(ch) = map.get(&last) {
-                    return Some((1, ch.to_string(), target));
-                }
-            }
-        }
         let word = end
             .rsplit(|c: char| !c.is_alphabetic() && c != '-' && c != '\'')
             .next()?;
@@ -209,23 +216,51 @@ mod caret_tests {
             "съешь",
             "Работает",
         ] {
-            let (_, en, _) = c.repeat_or_convert(word, None).unwrap();
+            let (_, en, _) = c.toggle_at_caret(word, Layout::Ru, None).unwrap();
             if word == "работает" {
                 assert_eq!(en, "hf,jnftn");
             }
             let prefix = format!("всё {en}");
             assert_eq!(
-                c.repeat_or_convert(&prefix, Some(&en)),
+                c.toggle_at_caret(
+                    &prefix,
+                    Layout::En,
+                    Some(&(word.to_owned(), en.clone(), Layout::En))
+                ),
                 Some((en.chars().count(), word.to_owned(), Layout::Ru))
             );
         }
     }
 
     #[test]
+    fn punctuation_round_trip_uses_the_source_layout() {
+        let c = LayoutConverter::new(&StaticKeymap);
+        for (original, source, inserted, target) in [
+            ("?", Layout::En, ",", Layout::Ru),
+            ("?", Layout::Ru, "&", Layout::En),
+            (",", Layout::En, "б", Layout::Ru),
+            (",", Layout::Ru, "?", Layout::En),
+        ] {
+            let first = c
+                .toggle_at_caret(&format!("ERP{original}"), source, None)
+                .unwrap();
+            assert_eq!(first, (1, inserted.to_owned(), target));
+            let previous = (original.to_owned(), first.1, target);
+            assert_eq!(
+                c.toggle_at_caret(&format!("ERP{inserted}"), target, Some(&previous)),
+                Some((1, original.to_owned(), source))
+            );
+        }
+    }
+    #[test]
     fn unrelated_comma_is_a_boundary() {
         let c = LayoutConverter::new(&StaticKeymap);
         assert_eq!(
-            c.repeat_or_convert("test,ghbdtn", Some("hf,jnftn")),
+            c.toggle_at_caret(
+                "test,ghbdtn",
+                Layout::En,
+                Some(&("работает".into(), "hf,jnftn".into(), Layout::En))
+            ),
             Some((6, "привет".to_owned(), Layout::Ru))
         );
     }
