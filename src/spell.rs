@@ -49,6 +49,8 @@ const RU_ALPHABET: &str = "абвгдеёжзийклмнопрстуфхцчш�
 pub enum SuggestionKind {
     /// Опечатка: слово исправлено редактированием одного символа.
     Typo,
+    /// Только подсказка, без автоматической подстановки.
+    Manual,
     /// Набрано в чужой раскладке: конвертация тех же клавиш.
     Layout,
 }
@@ -100,6 +102,21 @@ pub fn suggestions(
         Script::Cyrillic => (&langs.ru, &langs.en, RU_ALPHABET),
         Script::Other => return Vec::new(),
     };
+    let russian = matches!(script_of(&lower), Script::Cyrillic);
+    if russian {
+        // Частотный словарь субтитров содержит также распространённые ошибки.
+        if let Some((_, fixed)) = include_str!("../assets/lang/ru_typos.txt")
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(wrong, _)| *wrong == lower)
+        {
+            return vec![Suggestion {
+                text: apply_case(word, fixed.to_owned()),
+                freq: 0,
+                kind: SuggestionKind::Manual,
+            }];
+        }
+    }
     if model.valid(&lower) {
         return Vec::new(); // словарное слово — не ошибка
     }
@@ -136,6 +153,32 @@ pub fn suggestions(
         ));
     }
 
+    // Две ошибки: ограничиваем поиск началом слова и частотным словарём.
+    if russian && scored.is_empty() && (6..=32).contains(&lower.chars().count()) {
+        let prefix: String = lower.chars().take(2).collect();
+        let original: Vec<_> = lower.chars().skip(2).collect();
+        for (candidate, freq) in model.dict.starting_with(&prefix) {
+            if freq < MIN_TYPO_FREQ || candidate.len().abs_diff(lower.len()) > 4 {
+                continue;
+            }
+            let mut chars = [' '; 34];
+            let mut n = 0;
+            for c in candidate.chars().skip(2).take(chars.len()) {
+                chars[n] = c;
+                n += 1;
+            }
+            if close(&original, &chars[..n], 2) {
+                scored.push((
+                    candidate_score(freq, 0.),
+                    Suggestion {
+                        text: apply_case(word, candidate.to_owned()),
+                        freq,
+                        kind: SuggestionKind::Manual,
+                    },
+                ));
+            }
+        }
+    }
     // Скор по убыванию; при равенстве — частота, затем текст (детерминизм).
     scored.sort_by(|(sa, a), (sb, b)| {
         sb.total_cmp(sa)
@@ -144,6 +187,32 @@ pub fn suggestions(
     });
     scored.truncate(cfg.max_suggestions.max(1));
     scored.into_iter().map(|(_, s)| s).collect()
+}
+
+// Bounded edit search, including adjacent transpositions.
+fn close(mut a: &[char], mut b: &[char], budget: usize) -> bool {
+    if a.len().abs_diff(b.len()) > budget {
+        return false;
+    }
+    while !a.is_empty() && a.first() == b.first() {
+        a = &a[1..];
+        b = &b[1..];
+    }
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    if budget == 0 {
+        return false;
+    }
+    let k = budget - 1;
+    close(&a[1..], &b[1..], k)
+        || close(&a[1..], b, k)
+        || close(a, &b[1..], k)
+        || (a.len() > 1
+            && b.len() > 1
+            && a[0] == b[1]
+            && a[1] == b[0]
+            && close(&a[2..], &b[2..], k))
 }
 
 /// Итоговый скор кандидата: ln(частота) + бонус типа правки.
@@ -407,6 +476,17 @@ mod tests {
         // «helo» имеет двух кандидатов, показываем лучшего.
         let s = suggestions(&pair(), "helo", None, &c);
         assert_eq!(texts(&s), vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn extended_russian_is_manual() {
+        let langs = LangPair::from_tsv(EN_TSV, "программа\t4000\nпожалуста\t150");
+        for (word, expected) in [("Пожалуста", "Пожалуйста"), ("прогрммаа", "программа")]
+        {
+            let items = suggestions(&langs, word, None, &cfg());
+            assert_eq!(items[0].text, expected);
+            assert_eq!(items[0].kind, SuggestionKind::Manual);
+        }
     }
 
     #[test]

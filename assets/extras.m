@@ -97,7 +97,8 @@ void ss_capture_image(NSUInteger limit) {
     NSString *name=[NSString stringWithFormat:@"ss-%.6f-%@.png",NSDate.date.timeIntervalSince1970,NSUUID.UUID.UUIDString];
     if([fm createFileAtPath:[folder() URLByAppendingPathComponent:name].path contents:png attributes:@{NSFilePosixPermissions:@0600}]) trim(limit);
 }
-@interface SSImages:NSObject
+@interface SSImages:NSObject<NSMenuDelegate>
+@property(nonatomic,weak) id controller;
 @end
 @implementation SSImages
 + (void)onDeleteClipboard:(NSMenuItem *)item {
@@ -112,9 +113,9 @@ void ss_capture_image(NSUInteger limit) {
         [NSApp sendAction:NSSelectorFromString(@"onImageReady:") to:objc_getAssociatedObject(item,&optionsKey) from:item];
     }
 }
-@end
-void ss_images_menu(NSMenu *menu,id controller) {
-    NSMenu *images=[NSMenu new]; images.autoenablesItems=NO;
+- (void)menuNeedsUpdate:(NSMenu *)images {
+    if(images.numberOfItems)return;
+    id controller=self.controller;
     for(NSURL *url in files()){
         CGImageSourceRef src=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);
         if(!src)continue;
@@ -131,7 +132,116 @@ void ss_images_menu(NSMenu *menu,id controller) {
         [images addItem:item]; ss_clipboard_row(item);
         objc_setAssociatedObject(item,&optionsKey,controller,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    NSMenuItem *group=[[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Изображения (%ld)",(long)images.numberOfItems] action:nil keyEquivalent:@""];
-    if(images.numberOfItems)group.submenu=images; else group.enabled=NO;
+    if(!images.numberOfItems) [images addItemWithTitle:@"Нет изображений" action:nil keyEquivalent:@""].enabled=NO;
+}
+@end
+void ss_images_menu(NSMenu *menu,id controller) {
+    NSMenu *images=[NSMenu new]; images.autoenablesItems=NO;
+    SSImages *loader=[SSImages new];loader.controller=controller;
+    objc_setAssociatedObject(images,&optionsKey,loader,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    images.delegate=loader;
+    NSMenuItem *group=[[NSMenuItem alloc] initWithTitle:@"Изображения" action:nil keyEquivalent:@""];
+    group.submenu=images;
     [menu addItem:group]; [menu addItem:NSMenuItem.separatorItem];
+}
+
+@interface SSAppPicker : NSObject
+@property(nonatomic,strong) NSTextField *full, *filtered;
+@property(nonatomic,strong) NSButton *mode;
+@end
+
+@implementation SSAppPicker
+static NSMutableSet *appKeys(NSTextField *field) {
+    NSMutableSet *keys=[NSMutableSet new];
+    for(NSString *part in [field.stringValue componentsSeparatedByString:@","]) {
+        NSString *key=[part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if(key.length) [keys addObject:key];
+    }
+    return keys;
+}
+static NSDictionary *applicationNames(void) {
+    NSMutableDictionary *names=[NSMutableDictionary new];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    for(NSString *root in @[@"/Applications",@"/System/Applications",[@"~/Applications" stringByExpandingTildeInPath]]) {
+        NSDirectoryEnumerator *apps=[fm enumeratorAtURL:[NSURL fileURLWithPath:root isDirectory:YES]
+            includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles|NSDirectoryEnumerationSkipsPackageDescendants errorHandler:nil];
+        for(NSURL *url in apps) {
+            if(apps.level>2){[apps skipDescendants];continue;}
+            if(![url.pathExtension isEqual:@"app"])continue;
+            NSString *key=[NSBundle bundleWithURL:url].bundleIdentifier;
+            if(key.length) names[key]=url.lastPathComponent.stringByDeletingPathExtension;
+        }
+    }
+    for(NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications)
+        if(app.activationPolicy==NSApplicationActivationPolicyRegular && app.bundleIdentifier && app.localizedName)
+            names[app.bundleIdentifier]=app.localizedName;
+    return names;
+}
+- (void)choose:(NSButton *)sender {
+    NSAlert *alert=[NSAlert new];
+    alert.messageText=@"Приложения и исключения";
+    alert.informativeText=@"Режим определяет, где работают автоматические исправления при наборе. Полное исключение также отключает горячие клавиши, запоминание раскладки и сбор истории из программы.";
+    NSView *body=[[NSView alloc] initWithFrame:NSMakeRect(0,0,490,332)];
+    NSPopUpButton *mode=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,300,490,30) pullsDown:NO];
+    [mode addItemsWithTitles:@[@"Автоматически во всех, кроме выбранных",@"Автоматически только в выбранных"]];
+    [mode selectItemAtIndex:self.mode.state];
+    [body addSubview:mode];
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,490,294)];
+    scroll.hasVerticalScroller=YES; scroll.borderType=NSBezelBorder;
+    [body addSubview:scroll];
+    NSMutableSet *full=appKeys(self.full), *filtered=appKeys(self.filtered);
+    NSDictionary *names=applicationNames();
+    // Resolve a legacy display name to a single row, keeping ambiguous names intact.
+    for(NSMutableSet *set in @[full,filtered]) {
+        for(NSString *legacy in set.allObjects) {
+            if(names[legacy]) continue;
+            NSArray *matches=[names allKeysForObject:legacy];
+            if(matches.count==1) {
+                [set removeObject:legacy]; [set addObject:matches.firstObject];
+            }
+        }
+    }
+    NSMutableSet *keys=[NSMutableSet setWithArray:names.allKeys];
+    [keys unionSet:full]; [keys unionSet:filtered];
+    NSArray *ordered=[keys.allObjects sortedArrayUsingComparator:^NSComparisonResult(NSString *a,NSString *b){
+        BOOL x=[full containsObject:a]||[filtered containsObject:a], y=[full containsObject:b]||[filtered containsObject:b];
+        if(x!=y)return x?NSOrderedAscending:NSOrderedDescending;
+        return [(names[a]?:a) localizedCaseInsensitiveCompare:(names[b]?:b)];
+    }];
+    CGFloat height=MAX(294,ordered.count*32);
+    NSView *list=[[NSView alloc] initWithFrame:NSMakeRect(0,0,466,height)];
+    NSMutableArray<NSPopUpButton *> *rows=[NSMutableArray new];
+    for(NSString *key in ordered) {
+        CGFloat y=height-32*(rows.count+1);
+        NSTextField *label=[NSTextField labelWithString:names[key]?:key];
+        label.frame=NSMakeRect(10,y+6,234,20); label.toolTip=key;
+        label.lineBreakMode=NSLineBreakByTruncatingTail;
+        [list addSubview:label];
+        NSPopUpButton *choice=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(246,y+2,216,28) pullsDown:NO];
+        [choice addItemsWithTitles:@[@"По умолчанию",@"Выбрано",@"Полностью исключить"]];
+        [choice selectItemAtIndex:[full containsObject:key]?2:[filtered containsObject:key]?1:0];
+        [list addSubview:choice]; [rows addObject:choice];
+    }
+    scroll.documentView=list;
+    [list scrollPoint:NSMakePoint(0,height)];
+    alert.accessoryView=body;
+    [alert addButtonWithTitle:@"Готово"]; [alert addButtonWithTitle:@"Отмена"];
+    [alert beginSheetModalForWindow:sender.window completionHandler:^(NSModalResponse result){
+        if(result!=NSAlertFirstButtonReturn)return;
+        NSMutableArray *all=[NSMutableArray new], *selected=[NSMutableArray new];
+        for(NSUInteger i=0;i<rows.count;i++){
+            if(rows[i].indexOfSelectedItem==2) [all addObject:ordered[i]];
+            if(rows[i].indexOfSelectedItem==1) [selected addObject:ordered[i]];
+        }
+        self.mode.state=mode.indexOfSelectedItem;
+        self.full.stringValue=[all componentsJoinedByString:@","];
+        self.filtered.stringValue=[selected componentsJoinedByString:@","];
+    }];
+}
+@end
+void ss_apps(NSButton *button,NSTextField *full,NSTextField *filtered,NSButton *mode) {
+    SSAppPicker *picker=[SSAppPicker new];
+    picker.full=full;picker.filtered=filtered;picker.mode=mode;
+    objc_setAssociatedObject(button,@selector(choose:),picker,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    button.target=picker;button.action=@selector(choose:);
 }

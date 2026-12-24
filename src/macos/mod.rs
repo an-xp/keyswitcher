@@ -1,6 +1,7 @@
 //! Модуль macOS: реализация доступа к системе (активное окно, раскладка),
 //! меню-бар UI и режим печати (event tap).
 
+mod code_context;
 pub mod event_tap;
 pub mod ffi;
 pub mod headless;

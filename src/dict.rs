@@ -85,6 +85,13 @@ impl FrequencyDict {
         (self.words[i].as_ref(), self.freqs[i])
     }
 
+    pub fn starting_with<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, u64)> {
+        let first = self.words.partition_point(|w| w.as_ref() < prefix);
+        (first..self.len())
+            .map(|i| self.word_at(i))
+            .take_while(move |(word, _)| word.starts_with(prefix))
+    }
+
     /// Точная частота слова (0 — слова нет).
     pub fn freq(&self, word: &str) -> u64 {
         self.words

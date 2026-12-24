@@ -34,6 +34,7 @@ type Id = *mut Object;
 extern "C" {
     fn ss_options(button: Id, auto_box: Id, undo: Id, history: Id, key: Id, images: Id) -> Id;
     fn ss_sync(box_id: Id);
+    fn ss_apps(button: Id, full: Id, filtered: Id, mode: Id);
     fn ss_popup(menu: Id);
     fn ss_capture_image(limit: usize);
     fn ss_clear_images();
@@ -94,6 +95,10 @@ struct SettingsUi {
     idle_label: Id,
     idle_field: Id,
     exclude_field: Id,
+    filtered: Id,
+    mode: Id,
+    manual: Id,
+    code: Id,
     /// Чекбокс «автопереключение по печати» (typing_detect).
     typing_check: Id,
     /// Чекбокс «ретро-фикс» (retro_fix).
@@ -777,9 +782,12 @@ fn build_settings(controller: Id) -> SettingsUi {
         let tip = nsstring("Как долго помнить язык окна. После этого срока действует настройка «Раскладка для новых окон».");
         let _: () = msg_send![idle_label, setToolTip: tip];
         let _: () = msg_send![idle_field, setToolTip: tip];
-        label(22.0, 328.0, 233.0, "Исключения через запятую");
-        let exclude_field = field(260.0, 325.0, 232.0, "Исключения");
-        let _: () = msg_send![exclude_field, setPlaceholderString: nsstring("Terminal, 1Password")];
+        let exclude_field = field(0., 0., 1., "");
+        let filtered = field(0., 0., 1., "");
+        let mode = checkbox(0., 0., 1., "");
+        for v in [exclude_field, filtered, mode] {
+            let _: () = msg_send![v,setHidden:1i8];
+        }
 
         heading(271.0, "Смена раскладки выделенного текста");
         let modifiers = [
@@ -848,9 +856,13 @@ fn build_settings(controller: Id) -> SettingsUi {
         let images = checkbox(532., 256., 310., "Хранить изображения и скриншоты");
         label(534., 230., 296., "Только из буфера обмена, до 200 МБ.");
         label(534., 208., 296., "До 20 МБ на изображение.");
-        section(157., "Как задать сочетание");
-        label(534., 131., 300., "Введите, например, cmd+shift+v,");
-        label(534., 109., 300., "ctrl+option+z или F13.");
+        let apps = button(18., 474., "Приложения и исключения…", sel!(onOpenConfig:));
+        let _: () = msg_send![apps,setFrame:rect(18.,320.,478.,32.)];
+        ss_apps(apps, exclude_field, filtered, mode);
+        section(157., "Автопереключение");
+        let code = checkbox(532., 130., 310., "Не менять раскладку в коде и SQL");
+        let manual = checkbox(532., 102., 310., "Смена по хоткею в исключениях");
+        label(534., 77., 300., "Кроме полных исключений.");
         let words = ss_options(dict, correct_check, undo, clip_check, history, images);
         let save = button(715.0, 110.0, "Сохранить", sel!(onSaveSettings:));
         let _: () = msg_send![save, setKeyEquivalent: nsstring("\r")];
@@ -875,6 +887,10 @@ fn build_settings(controller: Id) -> SettingsUi {
             idle_label,
             idle_field,
             exclude_field,
+            filtered,
+            mode,
+            manual,
+            code,
             clip_limit,
             modifiers,
             key_popup,
@@ -957,6 +973,14 @@ fn fill_settings(s: &SettingsUi, cfg: &Config) {
             s.idle_field,
             setStringValue: nsstring(&cfg.idle_pause_seconds.to_string())
         ];
+        let _: () = msg_send![s.filtered,setStringValue:nsstring(&cfg.filter_apps.join(","))];
+        for (v, on) in [
+            (s.mode, cfg.only_listed),
+            (s.manual, cfg.allow_manual),
+            (s.code, cfg.detect_code),
+        ] {
+            let _: () = msg_send![v,setState:on as isize];
+        }
         let mut apps: Vec<String> = cfg.excluded_apps.iter().cloned().collect();
         apps.sort();
         let _: () = msg_send![s.exclude_field, setStringValue: nsstring(&apps.join(", "))];
@@ -971,6 +995,7 @@ fn read_settings(s: &SettingsUi, base: &Config) -> Result<Config, &'static str> 
         let on: isize = msg_send![s.auto_check, state];
         let idx: isize = msg_send![s.default_popup, indexOfSelectedItem];
         let idle: isize = msg_send![s.idle_field, integerValue];
+        let filtered: Id = msg_send![s.filtered, stringValue];
         let excl: Id = msg_send![s.exclude_field, stringValue];
         let excl = nsstring_to_string(excl).unwrap_or_default();
         let typing: isize = msg_send![s.typing_check, state];
@@ -1039,6 +1064,16 @@ fn read_settings(s: &SettingsUi, base: &Config) -> Result<Config, &'static str> 
                 _ => DefaultLayout::Keep,
             },
             idle_pause_seconds: idle.max(1) as u64,
+            filter_apps: nsstring_to_string(filtered)
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(String::from)
+                .collect(),
+            only_listed: checked(s.mode),
+            allow_manual: checked(s.manual),
+            detect_code: checked(s.code),
             excluded_apps: excl
                 .split(',')
                 .map(str::trim)
@@ -1193,6 +1228,7 @@ pub fn run_ui(system: MacSystem, config: Config) {
         // Подменю истории буфера обмена: элементы достраиваются перед
         // открытием (делегат menuNeedsUpdate:).
         let clip_item = menu_item("Буфер обмена", NIL, sel!(tick:), true);
+        let _: () = msg_send![clip_item,setAction:core::ptr::null::<std::ffi::c_void>()];
         let clip_submenu: Id = msg_send![class!(NSMenu), new];
         let _: () = msg_send![clip_submenu, setAutoenablesItems: 0i8];
         let _: () = msg_send![clip_submenu, setDelegate: controller];

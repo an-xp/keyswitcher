@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, Hotkey, HotkeyMods};
 use crate::engine::{Layout, System};
-use crate::keymap::codes;
+use crate::keymap::{codes, KeyChars};
 use crate::layout_convert::LayoutConverter;
 use crate::macos::ffi;
 use crate::macos::keymap::RuntimeKeymap;
@@ -167,6 +167,8 @@ pub struct TypingPipeline {
     flags: ffi::CGEventFlags,
     /// Активное окно в исключениях или это мы сами → не вмешиваемся.
     excluded: bool,
+    filtered: bool,
+    code: super::code_context::CodeContext,
     /// Последняя раскладка, которую мы видели/применяли (детект ручной смены).
     last_layout: Option<Layout>,
     /// Имя нашего бинарника (детект собственного окна настроек).
@@ -238,6 +240,8 @@ impl TypingPipeline {
             tap_source: core::ptr::null_mut(),
             flags: 0,
             excluded: false,
+            filtered: false,
+            code: Default::default(),
             last_layout: None,
             own_exe: std::env::current_exe()
                 .ok()
@@ -353,6 +357,11 @@ impl TypingPipeline {
             self.predictor.personal = config.words.iter().map(|w| w.to_lowercase()).collect();
         }
         if self.extras.words != config.words
+            || self.extras.allow_manual != config.allow_manual
+            || self.extras.detect_code != config.detect_code
+            || self.extras.typing_detect != config.typing_detect
+            || self.extras.min_prefix_chars != config.min_prefix_chars
+            || self.extras.switch_threshold != config.switch_threshold
             || self.extras.history_key != config.history_key
             || self.extras.undo_key != config.undo_key
             || self.extras.single_space != config.single_space
@@ -370,14 +379,20 @@ impl TypingPipeline {
 
         // Исключения: приложение из exclude_apps или мы сами (окно настроек).
         let mut active: Option<(String, String)> = None;
+        let old_policy = (self.excluded, self.filtered);
+        self.filtered = false;
         self.excluded = false;
         if let Some(win) = system.active_window() {
             self.excluded = is_own_app(&win.app_id, &win.app_name, self.own_exe.as_deref())
                 || config.is_excluded(&win.app_id)
                 || config.is_excluded(&win.app_name);
+            self.filtered = config.typing_filtered(&win.app_id, &win.app_name);
             active = Some((win.app_id, win.app_name));
         }
-        if self.current_app != active {
+        if self.current_app != active || old_policy != (self.excluded, self.filtered) {
+            self.code.reset();
+            self.hide_suggest_panel();
+            self.mod_tap_armed = None;
             self.undo = None;
             self.last_space = false;
             self.previous_conversion = None;
@@ -429,6 +444,8 @@ impl TypingPipeline {
         };
 
         let space = !self.excluded
+            && !self.filtered
+            && !self.code.active()
             && self.can_filter
             && keycode == codes::SPACE
             && mods_match(HotkeyMods::default(), self.flags);
@@ -453,7 +470,7 @@ impl TypingPipeline {
             self.show_history = true;
             return core::ptr::null_mut();
         }
-        let convert = !self.excluded && self.hotkey_matches(keycode);
+        let convert = self.manual_allowed() && self.hotkey_matches(keycode);
         if !convert {
             self.previous_conversion = None;
         }
@@ -497,7 +514,7 @@ impl TypingPipeline {
             self.request_convert();
             return core::ptr::null_mut();
         }
-        if self.suggest_hotkey_matches(keycode) {
+        if self.manual_allowed() && self.suggest_hotkey_matches(keycode) {
             log::debug!("хоткей вариантов: нажатие распознано (keycode={keycode:#x})");
             self.request_suggest();
             return event;
@@ -520,6 +537,7 @@ impl TypingPipeline {
             | ffi::KCG_FLAG_COMMAND
             | ffi::KCG_FLAG_NUMERIC_PAD;
         if self.flags & disallowed != 0 {
+            self.code.reset();
             self.predictor.forget_last();
             return event;
         }
@@ -539,6 +557,22 @@ impl TypingPipeline {
         // 8. Печатаем в предиктор (Shift XOR Caps — фактический регистр).
         let shift = self.flags & ffi::KCG_FLAG_SHIFT != 0;
         let caps = self.flags & ffi::KCG_FLAG_ALPHA_SHIFT != 0;
+        let in_code = if self.extras.detect_code && !self.filtered && current_layout == Layout::En {
+            self.code.feed(
+                keycode,
+                self.keymap
+                    .chars_for(keycode, shift)
+                    .and_then(|pair| pair.0),
+                Instant::now(),
+            )
+        } else {
+            self.code.reset();
+            false
+        };
+        let automatic = !self.filtered && !in_code;
+        let mut cfg = predictor_cfg(&self.extras);
+        cfg.enabled &= automatic;
+        self.predictor.update_config(cfg);
         let decision = self.predictor.feed_key(
             keycode,
             shift ^ caps,
@@ -559,7 +593,8 @@ impl TypingPipeline {
         {
             self.apply_switch(current_layout, layout, &replacement, typed);
         } else if let Some(word) = committed {
-            if (self.spell.enabled || self.autocorrect || self.extras.fix_caps)
+            if automatic
+                && (self.spell.enabled || self.autocorrect || self.extras.fix_caps)
                 && word.sep == Some(' ')
                 && !word.auto_switched
                 && self.clip.is_none()
@@ -1240,6 +1275,9 @@ impl TypingPipeline {
         self.system.current_layout()
     }
 
+    fn manual_allowed(&self) -> bool {
+        !self.excluded && (!self.filtered || self.extras.allow_manual)
+    }
     fn hotkey_matches(&self, keycode: u8) -> bool {
         if self.hotkey.key != Some(keycode) {
             return false;
@@ -1272,7 +1310,7 @@ impl TypingPipeline {
         let cur = unsafe { ffi::CGEventGetFlags(event) };
         self.flags = cur;
         let matched = self.matching_mod_tap(cur);
-        if self.excluded {
+        if !self.manual_allowed() {
             self.mod_tap_armed = None;
         } else if let Some(kind) = advance_tap(&mut self.mod_tap_armed, prev, cur, matched) {
             match kind {
@@ -1477,6 +1515,7 @@ extern "C" fn tap_callback(
         LEFT_MOUSE_DOWN => {
             pipeline.undo = None;
             pipeline.last_space = false;
+            pipeline.code.reset();
             if pipeline.panel_visible && !pipeline.suggest_panel.contains_mouse() {
                 pipeline.hide_suggest_panel();
             }

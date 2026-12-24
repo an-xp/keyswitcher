@@ -283,6 +283,10 @@ pub struct Config {
     /// Спеллчек-подсказки: попап с вариантами исправления по завершении слова.
     pub spell_suggest: bool,
     pub spell_autocorrect: bool,
+    pub filter_apps: Vec<String>,
+    pub only_listed: bool,
+    pub allow_manual: bool,
+    pub detect_code: bool,
     pub words: Vec<String>,
     pub fix_caps: bool,
     pub single_space: bool,
@@ -320,6 +324,10 @@ impl Default for Config {
             suggest_hotkey: Hotkey::cmd_tap(),
             spell_suggest: true,
             spell_autocorrect: false,
+            filter_apps: Vec::new(),
+            only_listed: false,
+            allow_manual: true,
+            detect_code: true,
             words: vec![],
             fix_caps: true,
             single_space: false,
@@ -426,7 +434,7 @@ impl Config {
              suggest_hotkey = {}\n\n\
              # Спеллчек-подсказки: после разделителя показывать попап с вариантами\n\
              # исправления, если слово похоже на опечатку (клик или цифры 1-9)\n\
-             spell_suggest = {}\nspell_autocorrect = {}\nwords = {}\nfix_caps = {}\nsingle_space = {}\nclip_images = {}\nundo_key = {}\nhistory_key = {}\n\n\
+             spell_suggest = {}\nfilter_apps = {}\nonly_listed = {}\nallow_manual = {}\ndetect_code = {}\nspell_autocorrect = {}\nwords = {}\nfix_caps = {}\nsingle_space = {}\nclip_images = {}\nundo_key = {}\nhistory_key = {}\n\n\
              # Минимальная длина слова для спеллчек-подсказок\n\
              spell_min_chars = {}\n\n\
              # Сколько вариантов исправления показывать (1..9)\n\
@@ -453,7 +461,7 @@ impl Config {
             self.convert_hotkey.to_display_string(),
             self.suggest_hotkey.to_display_string(),
             self.spell_suggest,
-            self.spell_autocorrect,self.words.join(", "),self.fix_caps,self.single_space,self.clip_images,self.undo_key.to_display_string(),self.history_key.to_display_string(),
+            self.filter_apps.join(","),self.only_listed,self.allow_manual,self.detect_code,self.spell_autocorrect,self.words.join(", "),self.fix_caps,self.single_space,self.clip_images,self.undo_key.to_display_string(),self.history_key.to_display_string(),
             self.spell_min_chars,
             self.spell_max_suggestions,
             self.sound_switch,
@@ -548,6 +556,29 @@ impl Config {
                         cfg.history_key = h
                     }
                 }
+                "filter_apps" => {
+                    cfg.filter_apps = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(String::from)
+                        .collect()
+                }
+                "only_listed" => {
+                    if let Some(b) = parse_bool(value) {
+                        cfg.only_listed = b
+                    }
+                }
+                "allow_manual" => {
+                    if let Some(b) = parse_bool(value) {
+                        cfg.allow_manual = b
+                    }
+                }
+                "detect_code" => {
+                    if let Some(b) = parse_bool(value) {
+                        cfg.detect_code = b
+                    }
+                }
                 "spell_autocorrect" => {
                     if let Some(b) = parse_bool(value) {
                         cfg.spell_autocorrect = b;
@@ -587,6 +618,13 @@ impl Config {
             }
         }
         cfg
+    }
+
+    pub fn typing_filtered(&self, id: &str, name: &str) -> bool {
+        self.filter_apps
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(id) || a.to_lowercase() == name.to_lowercase())
+            != self.only_listed
     }
 
     /// Сравнение без учёта регистра (полный Unicode: имена приложений
@@ -833,6 +871,17 @@ idle_pause_seconds = -5
         let cfg = Config::parse("typing_detect = no\nretro_fix = 0\n");
         assert!(!cfg.typing_detect);
         assert!(!cfg.retro_fix);
+    }
+
+    #[test]
+    fn application_modes() {
+        let mut c =
+            Config::parse("filter_apps = org.sql,Терминал\nallow_manual=false\ndetect_code=false");
+        c = Config::parse(&c.to_file_string());
+        assert!(c.typing_filtered("ORG.SQL", "x") && c.typing_filtered("x", "терминал"));
+        assert!(!c.allow_manual && !c.detect_code && !c.typing_filtered("x", "x"));
+        c.only_listed = true;
+        assert!(c.typing_filtered("x", "x") && !c.typing_filtered("org.sql", "x"));
     }
 
     #[test]

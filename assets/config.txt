@@ -66,3 +66,11 @@ single_space = false
 undo_key = ctrl+option+z
 history_key = cmd+shift+v
 clip_images = true
+
+# Автоматика при вводе. Названия или идентификаторы приложений через запятую.
+filter_apps =
+# true — только в выбранных, false — во всех кроме выбранных.
+only_listed = false
+# Ручная конвертация вне автоматики (не действует в exclude_apps).
+allow_manual = true
+detect_code = true
