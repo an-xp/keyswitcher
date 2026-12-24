@@ -637,6 +637,15 @@ impl Config {
     }
 }
 
+/// In allow-list mode the selected apps are those with automatic typing.
+pub fn manual_enabled(only_listed: bool, filtered: bool, allow: bool) -> bool {
+    if only_listed {
+        !filtered && allow
+    } else {
+        !filtered || allow
+    }
+}
+
 /// Булево значение файла конфигурации. `None` — нераспознанное значение:
 /// как и для чисел, сохраняется прежнее (не выключаем фичу из-за опечатки).
 fn parse_bool(v: &str) -> Option<bool> {
@@ -873,6 +882,15 @@ idle_pause_seconds = -5
         assert!(!cfg.retro_fix);
     }
 
+    #[test]
+    fn selected_hotkey() {
+        for enabled in [false, true] {
+            assert_eq!(manual_enabled(false, true, enabled), enabled);
+            assert!(manual_enabled(false, false, enabled));
+            assert_eq!(manual_enabled(true, false, enabled), enabled);
+            assert!(!manual_enabled(true, true, enabled));
+        }
+    }
     #[test]
     fn application_modes() {
         let mut c =

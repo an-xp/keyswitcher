@@ -168,6 +168,7 @@ pub struct TypingPipeline {
     /// Активное окно в исключениях или это мы сами → не вмешиваемся.
     excluded: bool,
     filtered: bool,
+    only_listed: bool,
     code: super::code_context::CodeContext,
     /// Последняя раскладка, которую мы видели/применяли (детект ручной смены).
     last_layout: Option<Layout>,
@@ -241,6 +242,7 @@ impl TypingPipeline {
             flags: 0,
             excluded: false,
             filtered: false,
+            only_listed: config.only_listed,
             code: Default::default(),
             last_layout: None,
             own_exe: std::env::current_exe()
@@ -279,10 +281,11 @@ impl TypingPipeline {
         }
         let user_info: *mut TypingPipeline = self;
 
-        // Активный тап (может менять/поглощать события — запас на будущее;
-        // сейчас события мы не модифицируем). При отказе — слушающий.
-        let mut listen_only = false;
-        let mut tap_port = unsafe {
+        // A passive tap cannot replace text and would prevent a retry after consent.
+        if !unsafe { ffi::AXIsProcessTrusted() } {
+            return false;
+        }
+        let tap_port = unsafe {
             ffi::CGEventTapCreate(
                 ffi::KCG_SESSION_EVENT_TAP,
                 ffi::KCG_HEAD_INSERT_EVENT_TAP,
@@ -293,29 +296,19 @@ impl TypingPipeline {
             )
         };
         if tap_port.is_null() {
-            listen_only = true;
-            tap_port = unsafe {
-                ffi::CGEventTapCreate(
-                    ffi::KCG_SESSION_EVENT_TAP,
-                    ffi::KCG_HEAD_INSERT_EVENT_TAP,
-                    ffi::KCG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                    TAP_MASK,
-                    tap_callback,
-                    user_info.cast(),
-                )
-            };
-        }
-        if tap_port.is_null() {
             return false;
         }
-        self.can_filter = !listen_only;
-        self.tap_port = tap_port;
         let tap_source =
             unsafe { ffi::CFMachPortCreateRunLoopSource(core::ptr::null_mut(), tap_port, 0) };
         if tap_source.is_null() {
+            unsafe {
+                ffi::CFRelease(tap_port as ffi::CFTypeRef);
+            }
             log::warn!("Режим печати: run-loop source не создан");
             return false;
         }
+        self.tap_port = tap_port;
+        self.can_filter = true;
         self.tap_source = tap_source;
         unsafe {
             ffi::CFRunLoopAddSource(
@@ -324,10 +317,7 @@ impl TypingPipeline {
                 ffi::kCFRunLoopCommonModes,
             );
         }
-        log::info!(
-            "Режим печати: тап установлен ({})",
-            if listen_only { "listen-only" } else { "active" }
-        );
+        log::info!("Режим печати: активный тап установлен");
         true
     }
 
@@ -379,6 +369,7 @@ impl TypingPipeline {
 
         // Исключения: приложение из exclude_apps или мы сами (окно настроек).
         let mut active: Option<(String, String)> = None;
+        self.only_listed = config.only_listed;
         let old_policy = (self.excluded, self.filtered);
         self.filtered = false;
         self.excluded = false;
@@ -1276,7 +1267,12 @@ impl TypingPipeline {
     }
 
     fn manual_allowed(&self) -> bool {
-        !self.excluded && (!self.filtered || self.extras.allow_manual)
+        !self.excluded
+            && crate::config::manual_enabled(
+                self.only_listed,
+                self.filtered,
+                self.extras.allow_manual,
+            )
     }
     fn hotkey_matches(&self, keycode: u8) -> bool {
         if self.hotkey.key != Some(keycode) {

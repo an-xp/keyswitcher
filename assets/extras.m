@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <objc/runtime.h>
 #import <ImageIO/ImageIO.h>
 extern void ss_clipboard_row(NSMenuItem *);
@@ -147,7 +148,7 @@ void ss_images_menu(NSMenu *menu,id controller) {
 
 @interface SSAppPicker : NSObject
 @property(nonatomic,strong) NSTextField *full, *filtered;
-@property(nonatomic,strong) NSButton *mode;
+@property(nonatomic,strong) NSButton *mode, *manual;
 @end
 
 @implementation SSAppPicker
@@ -180,12 +181,17 @@ static NSDictionary *applicationNames(void) {
 - (void)choose:(NSButton *)sender {
     NSAlert *alert=[NSAlert new];
     alert.messageText=@"Приложения и исключения";
-    alert.informativeText=@"Режим определяет, где работают автоматические исправления при наборе. Полное исключение также отключает горячие клавиши, запоминание раскладки и сбор истории из программы.";
-    NSView *body=[[NSView alloc] initWithFrame:NSMakeRect(0,0,490,332)];
-    NSPopUpButton *mode=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,300,490,30) pullsDown:NO];
-    [mode addItemsWithTitles:@[@"Автоматически во всех, кроме выбранных",@"Автоматически только в выбранных"]];
+    alert.informativeText=@"Определение логики работы программы в приложениях.";
+    NSView *body=[[NSView alloc] initWithFrame:NSMakeRect(0,0,490,396)];
+    NSPopUpButton *mode=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,364,490,30) pullsDown:NO];
+    [mode addItemsWithTitles:@[@"Работает во всех кроме выбранных",@"Работает только в выбранных"]];
     [mode selectItemAtIndex:self.mode.state];
     [body addSubview:mode];
+    NSButton *manual=[NSButton checkboxWithTitle:@"Включить переключение раскладки сочетанием клавиш в выбранных приложениях" target:nil action:nil];
+    manual.frame=NSMakeRect(4,306,480,48);
+    manual.cell.wraps=YES;
+    manual.state=self.manual.state;
+    [body addSubview:manual];
     NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,490,294)];
     scroll.hasVerticalScroller=YES; scroll.borderType=NSBezelBorder;
     [body addSubview:scroll];
@@ -210,16 +216,14 @@ static NSDictionary *applicationNames(void) {
     }];
     CGFloat height=MAX(294,ordered.count*32);
     NSView *list=[[NSView alloc] initWithFrame:NSMakeRect(0,0,466,height)];
-    NSMutableArray<NSPopUpButton *> *rows=[NSMutableArray new];
+    NSMutableArray<NSButton *> *rows=[NSMutableArray new];
     for(NSString *key in ordered) {
         CGFloat y=height-32*(rows.count+1);
-        NSTextField *label=[NSTextField labelWithString:names[key]?:key];
-        label.frame=NSMakeRect(10,y+6,234,20); label.toolTip=key;
-        label.lineBreakMode=NSLineBreakByTruncatingTail;
-        [list addSubview:label];
-        NSPopUpButton *choice=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(246,y+2,216,28) pullsDown:NO];
-        [choice addItemsWithTitles:@[@"По умолчанию",@"Выбрано",@"Полностью исключить"]];
-        [choice selectItemAtIndex:[full containsObject:key]?2:[filtered containsObject:key]?1:0];
+        NSButton *choice=[NSButton checkboxWithTitle:names[key]?:key target:nil action:nil];
+        choice.frame=NSMakeRect(10,y+3,448,26);
+        choice.state=[filtered containsObject:key];
+        choice.enabled=![full containsObject:key];
+        choice.toolTip=choice.enabled?key:@"Полное исключение в config.txt (exclude_apps)";
         [list addSubview:choice]; [rows addObject:choice];
     }
     scroll.documentView=list;
@@ -228,20 +232,57 @@ static NSDictionary *applicationNames(void) {
     [alert addButtonWithTitle:@"Готово"]; [alert addButtonWithTitle:@"Отмена"];
     [alert beginSheetModalForWindow:sender.window completionHandler:^(NSModalResponse result){
         if(result!=NSAlertFirstButtonReturn)return;
-        NSMutableArray *all=[NSMutableArray new], *selected=[NSMutableArray new];
-        for(NSUInteger i=0;i<rows.count;i++){
-            if(rows[i].indexOfSelectedItem==2) [all addObject:ordered[i]];
-            if(rows[i].indexOfSelectedItem==1) [selected addObject:ordered[i]];
-        }
+        NSMutableArray *selected=[NSMutableArray new];
+        for(NSUInteger i=0;i<rows.count;i++)
+            if(rows[i].state==NSControlStateValueOn) [selected addObject:ordered[i]];
         self.mode.state=mode.indexOfSelectedItem;
-        self.full.stringValue=[all componentsJoinedByString:@","];
+        self.manual.state=manual.state;
         self.filtered.stringValue=[selected componentsJoinedByString:@","];
     }];
 }
 @end
-void ss_apps(NSButton *button,NSTextField *full,NSTextField *filtered,NSButton *mode) {
+void ss_apps(NSButton *button,NSTextField *full,NSTextField *filtered,NSButton *mode,NSButton *manual) {
     SSAppPicker *picker=[SSAppPicker new];
-    picker.full=full;picker.filtered=filtered;picker.mode=mode;
+    picker.full=full;picker.filtered=filtered;picker.mode=mode;picker.manual=manual;
     objc_setAssociatedObject(button,@selector(choose:),picker,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     button.target=picker;button.action=@selector(choose:);
+}
+
+@interface SSAccess : NSObject
+@end
+@implementation SSAccess
++ (void)openAccess:(id)sender {
+    NSWorkspace *workspace=NSWorkspace.sharedWorkspace;
+    NSURL *url=[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+    if(![workspace openURL:url]) {
+        [workspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security"]];
+    }
+}
+@end
+
+void ss_access_button(NSButton *button) {
+    button.target=SSAccess.class;
+    button.action=@selector(openAccess:);
+}
+void ss_start_access(NSMenu *menu) {
+    NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]?:@"";
+    NSMenuItem *about=[menu addItemWithTitle:[@"Smartswitcher " stringByAppendingString:version] action:nil keyEquivalent:@""];
+    about.enabled=NO;
+    NSMenuItem *access=[menu addItemWithTitle:@"Универсальный доступ…" action:@selector(openAccess:) keyEquivalent:@""];
+    access.target=SSAccess.class;
+    void (^refresh)(void)=^{
+        access.title=AXIsProcessTrusted()?@"Универсальный доступ включён…":@"Включить универсальный доступ…";
+    };
+    refresh();
+    [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer){(void)timer;refresh();}];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if(AXIsProcessTrusted()) return;
+        NSAlert *alert=[NSAlert new];
+        alert.messageText=@"Разрешите Smartswitcher исправлять текст";
+        alert.informativeText=[NSString stringWithFormat:@"Для обработки клавиш и изменения текста в других приложениях нужен универсальный доступ. Включите Smartswitcher в системных настройках. Если программы нет в списке, нажмите «+» и выберите её.\n\nЗапущенная копия\n%@",NSBundle.mainBundle.bundlePath];
+        [alert addButtonWithTitle:@"Открыть настройки"];
+        [alert addButtonWithTitle:@"Позже"];
+        [NSApp activateIgnoringOtherApps:YES];
+        if([alert runModal]==NSAlertFirstButtonReturn) [SSAccess openAccess:nil];
+    });
 }

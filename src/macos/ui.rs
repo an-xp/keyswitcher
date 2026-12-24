@@ -34,7 +34,9 @@ type Id = *mut Object;
 extern "C" {
     fn ss_options(button: Id, auto_box: Id, undo: Id, history: Id, key: Id, images: Id) -> Id;
     fn ss_sync(box_id: Id);
-    fn ss_apps(button: Id, full: Id, filtered: Id, mode: Id);
+    fn ss_apps(button: Id, full: Id, filtered: Id, mode: Id, manual: Id);
+    fn ss_access_button(button: Id);
+    fn ss_start_access(menu: Id);
     fn ss_popup(menu: Id);
     fn ss_capture_image(limit: usize);
     fn ss_clear_images();
@@ -785,7 +787,8 @@ fn build_settings(controller: Id) -> SettingsUi {
         let exclude_field = field(0., 0., 1., "");
         let filtered = field(0., 0., 1., "");
         let mode = checkbox(0., 0., 1., "");
-        for v in [exclude_field, filtered, mode] {
+        let manual = checkbox(0., 0., 1., "");
+        for v in [exclude_field, filtered, mode, manual] {
             let _: () = msg_send![v,setHidden:1i8];
         }
 
@@ -858,11 +861,18 @@ fn build_settings(controller: Id) -> SettingsUi {
         label(534., 208., 296., "До 20 МБ на изображение.");
         let apps = button(18., 474., "Приложения и исключения…", sel!(onOpenConfig:));
         let _: () = msg_send![apps,setFrame:rect(18.,320.,478.,32.)];
-        ss_apps(apps, exclude_field, filtered, mode);
+        ss_apps(apps, exclude_field, filtered, mode, manual);
         section(157., "Автопереключение");
         let code = checkbox(532., 130., 310., "Не менять раскладку в коде и SQL");
-        let manual = checkbox(532., 102., 310., "Смена по хоткею в исключениях");
-        label(534., 77., 300., "Кроме полных исключений.");
+        let access = button(528., 298., "Универсальный доступ…", sel!(onOpenConfig:));
+        let _: () = msg_send![access,setFrame:rect(528.,84.,298.,32.)];
+        ss_access_button(access);
+        label(
+            333.,
+            18.,
+            232.,
+            concat!("Smartswitcher ", env!("CARGO_PKG_VERSION")),
+        );
         let words = ss_options(dict, correct_check, undo, clip_check, history, images);
         let save = button(715.0, 110.0, "Сохранить", sel!(onSaveSettings:));
         let _: () = msg_send![save, setKeyEquivalent: nsstring("\r")];
@@ -1239,6 +1249,7 @@ pub fn run_ui(system: MacSystem, config: Config) {
 
         let sep2: Id = msg_send![class!(NSMenuItem), separatorItem];
         let _: () = msg_send![menu, addItem: sep2];
+        ss_start_access(menu);
         add_menu_action(menu, "Настройки…", controller, sel!(onOpenSettings:));
         add_menu_action(menu, "Открыть config.txt", controller, sel!(onOpenConfig:));
         add_menu_action(menu, "Открыть журнал", controller, sel!(onOpenLog:));

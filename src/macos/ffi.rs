@@ -171,8 +171,9 @@ pub const KCG_SESSION_EVENT_TAP: c_int = 1;
 pub const KCG_HEAD_INSERT_EVENT_TAP: c_int = 0;
 /// kCGEventTapOptionDefault (активный тап).
 pub const KCG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
-/// kCGEventTapOptionListenOnly (пассивный тап).
-pub const KCG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+extern "C" {
+    pub fn AXIsProcessTrusted() -> bool;
+}
 /// kCGKeyboardEventKeycode.
 pub const KCG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 /// kCGKeyboardEventAutorepeat.
