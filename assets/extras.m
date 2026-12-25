@@ -146,6 +146,37 @@ void ss_images_menu(NSMenu *menu,id controller) {
     [menu addItem:group]; [menu addItem:NSMenuItem.separatorItem];
 }
 
+@interface SSAppSearch : NSSearchField
+@property(nonatomic,weak) NSView *list;
+@property(nonatomic,weak) NSTextField *empty;
+@property(nonatomic,copy) NSArray<NSButton *> *rows;
+@property(nonatomic,copy) NSArray<NSString *> *keys;
+@end
+
+@implementation SSAppSearch
+- (void)filterApps:(id)sender {
+    (void)sender;
+    NSString *query=[self.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSUInteger count=0;
+    for(NSUInteger i=0;i<self.rows.count;i++){
+        NSButton *row=self.rows[i];
+        row.hidden=query.length && ![row.accessibilityLabel localizedCaseInsensitiveContainsString:query]
+            && ![self.keys[i] localizedCaseInsensitiveContainsString:query];
+        if(!row.hidden) count++;
+    }
+    CGFloat height=MAX(294,count*32);
+    [self.list setFrameSize:NSMakeSize(466,height)];
+    CGFloat top=height;
+    for(NSButton *row in self.rows){
+        if(row.hidden) continue;
+        top-=32;
+        [row setFrameOrigin:NSMakePoint(10,top+3)];
+    }
+    self.empty.hidden=count!=0;
+    [self.list scrollPoint:NSMakePoint(0,height)];
+}
+@end
+
 @interface SSAppPicker : NSObject
 @property(nonatomic,strong) NSTextField *full, *filtered;
 @property(nonatomic,strong) NSButton *mode, *manual;
@@ -187,13 +218,13 @@ static NSDictionary *applicationNames(NSMutableDictionary<NSString *, NSURL *> *
     NSAlert *alert=[NSAlert new];
     alert.messageText=@"Приложения и исключения";
     alert.informativeText=@"Определение логики работы программы в приложениях.";
-    NSView *body=[[NSView alloc] initWithFrame:NSMakeRect(0,0,490,396)];
-    NSPopUpButton *mode=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,364,490,30) pullsDown:NO];
+    NSView *body=[[NSView alloc] initWithFrame:NSMakeRect(0,0,490,436)];
+    NSPopUpButton *mode=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,404,490,30) pullsDown:NO];
     [mode addItemsWithTitles:@[@"Работает во всех кроме выбранных",@"Работает только в выбранных"]];
     [mode selectItemAtIndex:self.mode.state];
     [body addSubview:mode];
     NSButton *manual=[NSButton checkboxWithTitle:@"Включить переключение раскладки сочетанием клавиш в выбранных приложениях" target:nil action:nil];
-    manual.frame=NSMakeRect(4,306,480,48);
+    manual.frame=NSMakeRect(4,346,480,48);
     manual.cell.wraps=YES;
     manual.state=self.manual.state;
     [body addSubview:manual];
@@ -248,7 +279,21 @@ static NSDictionary *applicationNames(NSMutableDictionary<NSString *, NSURL *> *
     }
     scroll.documentView=list;
     [list scrollPoint:NSMakePoint(0,height)];
+    NSTextField *empty=[NSTextField labelWithString:@"Приложения не найдены"];
+    empty.frame=NSMakeRect(10,205,466,22);
+    empty.alignment=NSTextAlignmentCenter;
+    empty.textColor=NSColor.secondaryLabelColor;
+    empty.hidden=rows.count!=0;
+    [body addSubview:empty];
+    SSAppSearch *search=[[SSAppSearch alloc] initWithFrame:NSMakeRect(2,304,486,28)];
+    search.placeholderString=@"Поиск по названию или идентификатору";
+    search.accessibilityLabel=@"Поиск приложений";
+    search.list=list; search.rows=rows; search.keys=ordered; search.empty=empty;
+    search.sendsSearchStringImmediately=YES;
+    search.target=search; search.action=@selector(filterApps:);
+    [body addSubview:search];
     alert.accessoryView=body;
+    alert.window.initialFirstResponder=search;
     [alert addButtonWithTitle:@"Готово"]; [alert addButtonWithTitle:@"Отмена"];
     [alert beginSheetModalForWindow:sender.window completionHandler:^(NSModalResponse result){
         if(result!=NSAlertFirstButtonReturn)return;
