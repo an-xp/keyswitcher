@@ -160,7 +160,7 @@ static NSMutableSet *appKeys(NSTextField *field) {
     }
     return keys;
 }
-static NSDictionary *applicationNames(void) {
+static NSDictionary *applicationNames(NSMutableDictionary<NSString *, NSURL *> *locations) {
     NSMutableDictionary *names=[NSMutableDictionary new];
     NSFileManager *fm=NSFileManager.defaultManager;
     for(NSString *root in @[@"/Applications",@"/System/Applications",[@"~/Applications" stringByExpandingTildeInPath]]) {
@@ -170,12 +170,17 @@ static NSDictionary *applicationNames(void) {
             if(apps.level>2){[apps skipDescendants];continue;}
             if(![url.pathExtension isEqual:@"app"])continue;
             NSString *key=[NSBundle bundleWithURL:url].bundleIdentifier;
-            if(key.length) names[key]=url.lastPathComponent.stringByDeletingPathExtension;
+            if(key.length) {
+                names[key]=url.lastPathComponent.stringByDeletingPathExtension;
+                locations[key]=url;
+            }
         }
     }
     for(NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications)
-        if(app.activationPolicy==NSApplicationActivationPolicyRegular && app.bundleIdentifier && app.localizedName)
+        if(app.activationPolicy==NSApplicationActivationPolicyRegular && app.bundleIdentifier && app.localizedName) {
             names[app.bundleIdentifier]=app.localizedName;
+            if(app.bundleURL) locations[app.bundleIdentifier]=app.bundleURL;
+        }
     return names;
 }
 - (void)choose:(NSButton *)sender {
@@ -196,7 +201,8 @@ static NSDictionary *applicationNames(void) {
     scroll.hasVerticalScroller=YES; scroll.borderType=NSBezelBorder;
     [body addSubview:scroll];
     NSMutableSet *full=appKeys(self.full), *filtered=appKeys(self.filtered);
-    NSDictionary *names=applicationNames();
+    NSMutableDictionary *locations=[NSMutableDictionary new];
+    NSDictionary *names=applicationNames(locations);
     // Resolve a legacy display name to a single row, keeping ambiguous names intact.
     for(NSMutableSet *set in @[full,filtered]) {
         for(NSString *legacy in set.allObjects) {
@@ -220,6 +226,20 @@ static NSDictionary *applicationNames(void) {
     for(NSString *key in ordered) {
         CGFloat y=height-32*(rows.count+1);
         NSButton *choice=[NSButton checkboxWithTitle:names[key]?:key target:nil action:nil];
+        // Use the title for the icon so the native checkbox and hit area stay intact.
+        NSURL *url=locations[key];
+        NSImage *icon=url ? [NSWorkspace.sharedWorkspace iconForFile:url.path] : nil;
+        if(!icon) icon=[NSImage imageNamed:NSImageNameApplicationIcon];
+        if(icon) {
+            NSTextAttachment *attachment=[NSTextAttachment new];
+            attachment.image=icon;
+            attachment.bounds=NSMakeRect(0,-5,20,20);
+            NSMutableAttributedString *title=[[NSAttributedString attributedStringWithAttachment:attachment] mutableCopy];
+            [title appendAttributedString:[[NSAttributedString alloc] initWithString:[@"  " stringByAppendingString:choice.title]
+                attributes:@{NSFontAttributeName:choice.font,NSForegroundColorAttributeName:NSColor.labelColor}]];
+            choice.accessibilityLabel=choice.title;
+            choice.attributedTitle=title;
+        }
         choice.frame=NSMakeRect(10,y+3,448,26);
         choice.state=[filtered containsObject:key];
         choice.enabled=![full containsObject:key];
