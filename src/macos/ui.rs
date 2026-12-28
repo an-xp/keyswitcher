@@ -841,7 +841,7 @@ fn build_settings(controller: Id) -> SettingsUi {
             let _: () = msg_send![l,setFont:font];
         };
         section(597., "Исправления");
-        let caps = checkbox(532., 570., 304., "Исправлять регистр «пРИВЕТ»");
+        let caps = checkbox(532., 570., 304., "Исправлять регистр «пРИВЕТ», «ПРивет»");
         let spaces = checkbox(532., 546., 304., "Убирать двойные пробелы");
         let dict = button(
             528.,

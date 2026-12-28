@@ -1828,6 +1828,21 @@ mod autocorrect_tests {
 fn caps_fix(word: &str) -> Option<String> {
     let mut chars = word.chars();
     let first = chars.next()?;
+    // Только русские буквы, чтобы не менять сокращения вроде IDs и APIs.
+    if matches!(first, 'А'..='Я' | 'Ё') {
+        let second = chars.next()?;
+        if matches!(second, 'А'..='Я' | 'Ё')
+            && !chars.as_str().is_empty()
+            && chars.clone().all(|c| matches!(c, 'а'..='я' | 'ё'))
+        {
+            return Some(format!(
+                "{first}{}{rest}",
+                second.to_lowercase(),
+                rest = chars.as_str()
+            ));
+        }
+        return None;
+    }
     if !first.is_lowercase() || word.chars().count() < 3 || !chars.clone().all(char::is_uppercase) {
         return None;
     }
@@ -1845,7 +1860,22 @@ mod extras_tests {
     fn caps_mistakes() {
         assert_eq!(caps_fix("пРИВЕТ").as_deref(), Some("Привет"));
         assert_eq!(caps_fix("hELLO").as_deref(), Some("Hello"));
-        for w in ["ERP", "iPhone", "Привет", "слово"] {
+        assert_eq!(caps_fix("ПРивет").as_deref(), Some("Привет"));
+        assert_eq!(caps_fix("ЁЛка").as_deref(), Some("Ёлка"));
+        assert_eq!(caps_fix("ВСё").as_deref(), Some("Всё"));
+        for w in [
+            "ERP",
+            "SQL",
+            "APIs",
+            "iPhone",
+            "Привет",
+            "слово",
+            "РФ",
+            "ПРИВЕТ",
+            "ПРИвет",
+            "ПРивЕт",
+            "ПР1",
+        ] {
             assert_eq!(caps_fix(w), None);
         }
     }
