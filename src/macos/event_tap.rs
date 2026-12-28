@@ -156,6 +156,10 @@ pub struct TypingPipeline {
     can_filter: bool,
     undo: Option<(i64, String, String)>,
     undo_pending: bool,
+    scripts: super::mixed::WordScripts,
+    mixed_check: Option<i64>,
+    mixed_guard: Option<(i64, String)>,
+    mixed_apply: Option<(i64, String, String)>,
     pending_word: Option<(CommittedWord, Layout, i64)>,
     /// CGEventSource для наших пост-событий (CombinedSessionState).
     posting_source: ffi::CGEventSourceRef,
@@ -235,6 +239,10 @@ impl TypingPipeline {
             can_filter: false,
             undo: None,
             undo_pending: false,
+            scripts: Default::default(),
+            mixed_check: None,
+            mixed_guard: None,
+            mixed_apply: None,
             pending_word: None,
             posting_source,
             tap_port: core::ptr::null_mut(),
@@ -382,6 +390,7 @@ impl TypingPipeline {
         }
         if self.current_app != active || old_policy != (self.excluded, self.filtered) {
             self.code.reset();
+            self.scripts = Default::default();
             self.hide_suggest_panel();
             self.mod_tap_armed = None;
             self.undo = None;
@@ -528,7 +537,10 @@ impl TypingPipeline {
             | ffi::KCG_FLAG_COMMAND
             | ffi::KCG_FLAG_NUMERIC_PAD;
         if self.flags & disallowed != 0 {
-            self.code.reset();
+            if keycode != codes::SPACE {
+                self.scripts = Default::default();
+                self.code.reset();
+            }
             self.predictor.forget_last();
             return event;
         }
@@ -541,6 +553,7 @@ impl TypingPipeline {
         };
         self.last_layout = Some(current_layout);
         if current_layout == Layout::Other {
+            self.scripts = Default::default();
             self.predictor.reset_word();
             return event;
         }
@@ -548,19 +561,39 @@ impl TypingPipeline {
         // 8. Печатаем в предиктор (Shift XOR Caps — фактический регистр).
         let shift = self.flags & ffi::KCG_FLAG_SHIFT != 0;
         let caps = self.flags & ffi::KCG_FLAG_ALPHA_SHIFT != 0;
-        let in_code = if self.extras.detect_code && !self.filtered && current_layout == Layout::En {
+        let in_code = if self.extras.detect_code
+            && !self.filtered
+            && (current_layout == Layout::En || self.code.active())
+        {
             self.code.feed(
                 keycode,
-                self.keymap
-                    .chars_for(keycode, shift)
-                    .and_then(|pair| pair.0),
+                if current_layout == Layout::En {
+                    self.keymap
+                        .chars_for(keycode, shift)
+                        .and_then(|pair| pair.0)
+                } else {
+                    Some(' ')
+                },
                 Instant::now(),
             )
         } else {
             self.code.reset();
             false
         };
-        let automatic = !self.filtered && !in_code;
+        let letter = self
+            .keymap
+            .chars_for(keycode, shift)
+            .and_then(|(en, ru)| if current_layout == Layout::En { en } else { ru })
+            .is_some_and(char::is_alphabetic);
+        if letter {
+            self.scripts.letter(current_layout, self.code.active());
+        }
+        let mixed = self.scripts.mixed();
+        let protected = in_code || self.filtered || self.scripts.code();
+        let automatic = !protected && !mixed;
+        if !letter && keycode != codes::BACKSPACE {
+            self.scripts = Default::default();
+        }
         let mut cfg = predictor_cfg(&self.extras);
         cfg.enabled &= automatic;
         self.predictor.update_config(cfg);
@@ -576,6 +609,20 @@ impl TypingPipeline {
         // 9. Решение: переключение + ретро-фикс; иначе — спеллчек
         // зафиксированного слова (попап у каретки).
         let committed = self.predictor.take_committed();
+        // Never treat the tail of a mixed word as a separate typo or short word.
+        if keycode == codes::SPACE
+            && (mixed || committed.as_ref().is_some_and(|w| w.auto_switched))
+            && matches!(decision, Decision::None)
+        {
+            if !protected && self.spell.enabled && self.clip.is_none() {
+                if let Some(pid) = self.system.frontmost_pid() {
+                    if self.arm_convert_timer(0.035, 0.) {
+                        self.mixed_check = Some(pid);
+                    }
+                }
+            }
+            return event;
+        }
         if let Decision::SwitchAndFix {
             layout,
             replacement,
@@ -685,8 +732,60 @@ impl TypingPipeline {
             .map(|(i, s)| format!("{}  {}", i + 1, s.text))
             .collect();
 
+        self.present_choices(&labels, &expected);
+    }
+
+    fn check_mixed(&mut self, pid: i64) {
+        if self.excluded
+            || self.filtered
+            || !self.spell.enabled
+            || self.system.frontmost_pid() != Some(pid)
+        {
+            return;
+        }
+        let Some(prefix) = crate::macos::system::ax_prefix(pid) else {
+            return;
+        };
+        let Some(word) = prefix
+            .strip_suffix(' ')
+            .and_then(|s| s.split_whitespace().next_back())
+        else {
+            return;
+        };
+        let expected = format!("{word} ");
+        if !verified_suffix(&prefix, &expected) {
+            return;
+        }
+        let candidates = super::mixed::choices(
+            word,
+            &self.converter,
+            self.predictor.langs(),
+            &self.predictor.personal,
+            &self.spell,
+        );
+        if candidates.is_empty() {
+            return;
+        }
+        self.mixed_guard = Some((pid, expected.clone()));
+        let labels: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{}  {}", i + 1, w))
+            .collect();
+        self.pending_fixes = candidates
+            .into_iter()
+            .map(|w| SuggestFix {
+                backspaces: expected.chars().count(),
+                text: format!("{w} "),
+                layout: None,
+            })
+            .collect();
+        self.present_choices(&labels, &expected);
+    }
+
+    fn present_choices(&mut self, labels: &[String], expected: &str) {
         let anchor = self.caret_anchor(expected.encode_utf16().count());
-        if !self.suggest_panel.show(&labels, anchor) {
+        if !self.suggest_panel.show(labels, anchor) {
             self.hide_suggest_panel();
             return;
         }
@@ -709,6 +808,7 @@ impl TypingPipeline {
             self.panel_visible = false;
         }
         self.pending_fixes.clear();
+        self.mixed_guard = None;
         self.panel_shown_at = None;
         self.panel_app = None;
     }
@@ -718,7 +818,17 @@ impl TypingPipeline {
         let Some(fix) = self.pending_fixes.get(index).cloned() else {
             return;
         };
+        let guard = self.mixed_guard.take();
         self.hide_suggest_panel();
+        if let Some((pid, expected)) = guard {
+            if self.clip.is_none()
+                && self.convert_timer.is_null()
+                && self.arm_convert_timer(0.01, 0.)
+            {
+                self.mixed_apply = Some((pid, expected, fix.text));
+            }
+            return;
+        }
         // Раскладка переключается ДО набора: keycode-события переводятся
         // приложением по текущей раскладке (см. `post_text`). Не удалось —
         // весь ввод уходит unicode-событиями (не зависят от раскладки).
@@ -751,6 +861,11 @@ impl TypingPipeline {
     /// AX-обмен в колбэке тапа недопустим (синхронный обмен тормозит печать),
     /// поэтому работа планируется one-shot таймером main run loop.
     fn request_convert(&mut self) {
+        self.scripts = Default::default();
+        if self.mixed_check.is_some() {
+            self.cancel_pending_input();
+        }
+        self.hide_suggest_panel();
         if !self.convert_timer.is_null() || self.clip.is_some() {
             return; // работа с выделением уже идёт
         }
@@ -815,6 +930,8 @@ impl TypingPipeline {
     fn cancel_pending_input(&mut self) {
         self.undo_pending = false;
         self.pending_word = None;
+        self.mixed_apply = None;
+        self.mixed_check = None;
         // Не прерываем восстановление буфера после уже выполненной вставки.
         if !self.convert_timer.is_null()
             && !matches!(self.clip.as_ref().map(|c| &c.phase), Some(ClipPhase::Paste))
@@ -837,6 +954,26 @@ impl TypingPipeline {
 
     /// Срабатывание таймера конвертации (main run loop, вне колбэка тапа).
     fn on_convert_timer(&mut self) {
+        if let Some(pid) = self.mixed_check.take() {
+            self.check_mixed(pid);
+            return;
+        }
+        if let Some((pid, expected, replacement)) = self.mixed_apply.take() {
+            if !self.excluded
+                && !self.filtered
+                && self.system.frontmost_pid() == Some(pid)
+                && crate::macos::system::ax_prefix(pid)
+                    .is_some_and(|p| verified_suffix(&p, &expected))
+                && self.system.frontmost_pid() == Some(pid)
+            {
+                unsafe {
+                    self.post_backspaces(expected.chars().count());
+                    self.post_unicode(&replacement);
+                }
+                self.predictor.forget_last();
+            }
+            return;
+        }
         if std::mem::take(&mut self.undo_pending) {
             if let Some((pid, original, fixed)) = self.undo.take() {
                 if self.autocorrect
@@ -1239,6 +1376,7 @@ impl TypingPipeline {
         }
         // Наше переключение не должно выглядеть ручной сменой.
         self.last_layout = Some(to);
+        self.scripts.switched(to, self.retro_fix);
         if self.retro_fix {
             unsafe {
                 self.post_backspaces(typed);
@@ -1512,6 +1650,7 @@ extern "C" fn tap_callback(
             pipeline.undo = None;
             pipeline.last_space = false;
             pipeline.code.reset();
+            pipeline.scripts = Default::default();
             if pipeline.panel_visible && !pipeline.suggest_panel.contains_mouse() {
                 pipeline.hide_suggest_panel();
             }

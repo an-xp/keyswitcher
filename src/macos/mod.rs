@@ -6,6 +6,7 @@ pub mod event_tap;
 pub mod ffi;
 pub mod headless;
 pub mod keymap;
+mod mixed;
 pub mod pasteboard;
 pub mod sound;
 pub mod suggest_panel;
