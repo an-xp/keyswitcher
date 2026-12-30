@@ -471,7 +471,12 @@ impl TypingPipeline {
             return core::ptr::null_mut();
         }
         let convert = self.manual_allowed() && self.hotkey_matches(keycode);
-        if !convert {
+        if !convert && keycode == codes::SPACE && mods_match(HotkeyMods::default(), self.flags) {
+            if let Some((original, inserted, _)) = &mut self.previous_conversion {
+                original.push(' ');
+                inserted.push(' ');
+            }
+        } else if !convert {
             self.previous_conversion = None;
         }
         if unsafe { ffi::CGEventGetIntegerValueField(event, ffi::KCG_KEYBOARD_EVENT_AUTOREPEAT) }
@@ -608,6 +613,15 @@ impl TypingPipeline {
 
         // 9. Решение: переключение + ретро-фикс; иначе — спеллчек
         // зафиксированного слова (попап у каретки).
+        let target = match &decision {
+            Decision::SwitchAndFix { layout, .. } => *layout,
+            Decision::None => current_layout,
+        };
+        if self.retro_fix {
+            if let Some(pair) = self.predictor.switched_pair(target) {
+                self.previous_conversion = Some(pair);
+            }
+        }
         let committed = self.predictor.take_committed();
         // Never treat the tail of a mixed word as a separate typo or short word.
         if keycode == codes::SPACE
@@ -663,7 +677,9 @@ impl TypingPipeline {
         let Some(typed_view) = typed_view else {
             return;
         };
-        if self.predictor.personal.contains(&typed_view.to_lowercase()) {
+        if crate::predictor::is_acronym(typed_view)
+            || self.predictor.personal.contains(&typed_view.to_lowercase())
+        {
             return;
         }
         if self.extras.fix_caps {
@@ -862,7 +878,7 @@ impl TypingPipeline {
     /// поэтому работа планируется one-shot таймером main run loop.
     fn request_convert(&mut self) {
         self.scripts = Default::default();
-        if self.mixed_check.is_some() {
+        if self.mixed_check.is_some() || self.pending_word.is_some() {
             self.cancel_pending_input();
         }
         self.hide_suggest_panel();
@@ -1371,6 +1387,7 @@ impl TypingPipeline {
     /// Переключение раскладки и ретро-фикс префикса.
     fn apply_switch(&mut self, from: Layout, to: Layout, replacement: &str, typed: usize) {
         if !self.system.set_layout(to) {
+            self.previous_conversion = None;
             log::warn!("Режим печати: не удалось переключить раскладку на {to:?}");
             return;
         }

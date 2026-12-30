@@ -72,9 +72,24 @@ impl LayoutConverter {
     /// Берём только слово слева от каретки. Раскладка определяется по тексту.
     pub fn at_caret(&self, prefix: &str) -> Option<(usize, String, Layout)> {
         let end = prefix.trim_end_matches(' ');
-        let word = end
-            .rsplit(|c: char| !c.is_alphabetic() && c != '-' && c != '\'')
-            .next()?;
+        // An isolated uppercase keyboard equivalent such as <AN (БФТ).
+        // Never absorb an operator from a neighbouring expression like x<AN.
+        let token = end.split_whitespace().next_back()?;
+        let mut keys = token.chars();
+        let leading_shift_symbol = keys.next().is_some_and(|c| {
+            c.is_ascii_punctuation()
+                && self
+                    .en_to_ru
+                    .get(&c)
+                    .is_some_and(|r| is_cyrillic(*r) && r.is_uppercase())
+        });
+        let word =
+            if leading_shift_symbol && token.len() >= 3 && keys.all(|c| c.is_ascii_uppercase()) {
+                token
+            } else {
+                end.rsplit(|c: char| !c.is_alphabetic() && c != '-' && c != '\'')
+                    .next()?
+            };
         if word.is_empty() || (word.len() == end.len() && prefix.encode_utf16().count() >= 128) {
             return None;
         }
@@ -205,6 +220,18 @@ mod caret_tests {
             assert_eq!(format!("{left}{replacement}&&?"), format!("{expected}&&?"));
         }
     }
+    #[test]
+    fn acronym_and_selection_boundaries() {
+        let c = LayoutConverter::new(&StaticKeymap);
+        assert_eq!(c.at_caret("это БФТ"), Some((3, "<AN".into(), Layout::En)));
+        assert_eq!(c.at_caret("это <AN "), Some((4, "БФТ ".into(), Layout::Ru)));
+        assert_eq!(c.at_caret("x<AN"), Some((2, "ФТ".into(), Layout::Ru)));
+        assert_eq!(c.at_caret("это >AN"), Some((3, "ЮФТ".into(), Layout::Ru)));
+        assert_eq!(c.convert("AN"), Some(("ФТ".into(), Layout::Ru)));
+        assert_eq!(c.convert("ФТ"), Some(("AN".into(), Layout::En)));
+        assert_eq!(c.convert("dtn"), Some(("вет".into(), Layout::Ru)));
+    }
+
     #[test]
     fn repeat_option_keeps_punctuation_inside_converted_word() {
         let c = LayoutConverter::new(&StaticKeymap);

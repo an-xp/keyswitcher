@@ -283,6 +283,28 @@ impl Predictor {
         self.pending.take()
     }
 
+    /// Both views of a rewritten word, including any subsequently typed letters.
+    pub fn switched_pair(&self, target: Layout) -> Option<(String, String, Layout)> {
+        let (mut en, mut ru, sep) = if self.switched {
+            (self.view(Layout::En)?, self.view(Layout::Ru)?, None)
+        } else {
+            let w = self
+                .pending
+                .as_ref()
+                .filter(|w| w.auto_switched && w.sep == Some(' '))?;
+            (w.view_en.clone()?, w.view_ru.clone()?, w.sep)
+        };
+        if let Some(ch) = sep {
+            en.push(ch);
+            ru.push(ch);
+        }
+        match target {
+            Layout::En => Some((ru, en, target)),
+            Layout::Ru => Some((en, ru, target)),
+            Layout::Other => None,
+        }
+    }
+
     /// Сбрасывает текущее слово (смена приложения, модификаторы, пауза...).
     pub fn reset_word(&mut self) {
         self.commit();
@@ -436,6 +458,14 @@ impl Predictor {
         let Some(ru_word) = self.view(Layout::Ru) else {
             return Decision::None;
         };
+        let typed = if current_layout == Layout::Ru {
+            &ru_word
+        } else {
+            &en_word
+        };
+        if is_acronym(typed) {
+            return Decision::None;
+        }
         let en_lower = en_word.to_lowercase();
         let ru_lower = ru_word.to_lowercase();
 
@@ -559,6 +589,9 @@ impl Predictor {
         {
             return None;
         }
+        if is_acronym(&view_of(word, Layout::En)?) {
+            return None;
+        }
         let ru = view_of(word, Layout::Ru)?;
         if !is_short_ru(&ru.to_lowercase()) {
             return None;
@@ -617,9 +650,7 @@ impl Predictor {
                 Layout::Ru => kp.ru,
                 Layout::Other => None,
             }?;
-            if !is_word_char(c) {
-                return None;
-            }
+            // The physical key belongs to the word even if its other view is punctuation.
             text.push(c);
         }
         let mut backspaces = word.len();
@@ -636,6 +667,11 @@ fn best_word_of<'a>(layout: Layout, en_lower: &'a str, ru_lower: &'a str) -> &'a
         Layout::En => en_lower,
         _ => ru_lower,
     }
+}
+
+/// Автоматика не меняет слова из двух и более заглавных букв.
+pub(crate) fn is_acronym(word: &str) -> bool {
+    word.chars().nth(1).is_some() && word.chars().all(char::is_uppercase)
 }
 
 /// Буква либо внутрисловный дефис/апостроф (алфавиты словарей: en `[a-z']`, ru `[а-яё-]`).
@@ -977,6 +1013,70 @@ mod tests {
         now += WORD_PAUSE + Duration::from_millis(100);
         let d = p.feed_key(0x0B, false, Layout::En, false, &StaticKeymap, now);
         assert_eq!(d, Decision::None); // буфер из 1 символа < min_prefix
+    }
+
+    #[test]
+    fn uppercase_protected_but_manual_still_works() {
+        for (word, layout) in [
+            ("БФТ", Layout::Ru),
+            ("ООО", Layout::Ru),
+            ("ИНН", Layout::Ru),
+            ("ERP", Layout::En),
+            ("SQL", Layout::En),
+            ("DS", Layout::En),
+        ] {
+            let mut p = Predictor::new(LangPair::load_embedded(), PredictorConfig::default());
+            let mut now = t0();
+            assert!(switch_only(&type_word(
+                &mut p,
+                word,
+                layout,
+                &mut now,
+                Duration::from_millis(40)
+            ))
+            .is_empty());
+            assert_eq!(
+                p.feed_key(
+                    crate::keymap::codes::SPACE,
+                    false,
+                    layout,
+                    false,
+                    &StaticKeymap,
+                    now
+                ),
+                Decision::None
+            );
+            let result = p.convert_last_word(layout).unwrap();
+            if word == "БФТ" {
+                assert_eq!(result.text, "<AN ");
+                assert_eq!(p.convert_last_word(Layout::En).unwrap().text, "БФТ ");
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_pair_keeps_punctuation_and_space() {
+        let mut p = pred(PredictorConfig::default());
+        let mut now = t0();
+        type_word(
+            &mut p,
+            "j,",
+            Layout::En,
+            &mut now,
+            Duration::from_millis(30),
+        );
+        p.feed_key(
+            crate::keymap::codes::SPACE,
+            false,
+            Layout::En,
+            false,
+            &StaticKeymap,
+            now,
+        );
+        assert_eq!(
+            p.switched_pair(Layout::Ru),
+            Some(("j, ".into(), "об ".into(), Layout::Ru))
+        );
     }
 
     #[test]
